@@ -45,3 +45,6 @@ next-env.d.ts
 *.lnk
 dev.stdout.log
 dev.stderr.log
+launcher.error.log
+/proteus-gui-journey-*/
+/proteus-workspace-journey-*/

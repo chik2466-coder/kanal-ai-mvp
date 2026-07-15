@@ -1,6 +1,8 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
+
+import { readAgentMemory, writeAgentMemory } from "./agent-memory.mjs";
 
 type Section =
   | "overview"
@@ -275,7 +277,12 @@ export default function Home() {
   const [feedbackScope, setFeedbackScope] = useState<FeedbackScope>("project");
   const [scheduleOpen, setScheduleOpen] = useState(false);
   const [scheduleDate, setScheduleDate] = useState("2026-07-16T10:00");
-  const [rules, setRules] = useState(initialRules);
+  const [agentRules, setAgentRules] = useState(initialRules);
+  const [feedbackCount, setFeedbackCount] = useState(12);
+  const [feedbackHistory, setFeedbackHistory] = useState<
+    Array<{ id: number; text: string; scope: string }>
+  >([]);
+  const [agentMemoryHydrated, setAgentMemoryHydrated] = useState(false);
   const [toast, setToast] = useState("");
   const [cost, setCost] = useState(186.42);
   const [tokens, setTokens] = useState(482700);
@@ -296,6 +303,42 @@ export default function Home() {
       contentStrategies[0],
     [selectedStrategy],
   );
+
+  useEffect(() => {
+    // Effects do not run during SSR, so the server and first client render use
+    // the same defaults. Persisted memory is applied only after hydration.
+    const timer = window.setTimeout(() => {
+      try {
+        const persisted = readAgentMemory(window.localStorage);
+        if (persisted) {
+          setFeedbackCount(persisted.feedbackCount);
+          setAgentRules(persisted.agentRules);
+          setFeedbackHistory(persisted.feedbackHistory);
+        }
+      } catch {
+        // Accessing the localStorage property itself can be forbidden by the
+        // browser before the storage adapter receives a call.
+      } finally {
+        setAgentMemoryHydrated(true);
+      }
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, []);
+
+  useEffect(() => {
+    // Do not overwrite an existing payload with SSR defaults before the read
+    // effect has had a chance to hydrate it.
+    if (!agentMemoryHydrated) return;
+    try {
+      writeAgentMemory(window.localStorage, {
+        feedbackCount,
+        agentRules,
+        feedbackHistory,
+      });
+    } catch {
+      // Restricted browser contexts may throw when localStorage is accessed.
+    }
+  }, [agentMemoryHydrated, feedbackCount, agentRules, feedbackHistory]);
 
   const showToast = (message: string) => {
     setToast(message);
@@ -330,13 +373,37 @@ export default function Home() {
   };
 
   const addFeedback = () => {
-    if (!feedbackText.trim()) return;
+    const text = feedbackText.trim();
+    if (!text) return;
     const scopeLabel =
       feedbackScope === "current"
         ? "только к текущему результату"
         : feedbackScope === "project"
           ? "ко всему проекту"
           : "ко всем проектам";
+    const ruleScope =
+      feedbackScope === "current"
+        ? "Текущий результат"
+        : feedbackScope === "project"
+          ? "Проект"
+          : "Все проекты";
+    if (feedbackScope !== "current") {
+      setAgentRules((items) => [
+        {
+          id: Math.max(0, ...items.map((item) => item.id)) + 1,
+          title: text,
+          detail: "Добавлено из подтверждённого замечания пользователя.",
+          scope: ruleScope,
+          enabled: true,
+        },
+        ...items,
+      ]);
+    }
+    setFeedbackCount((value) => value + 1);
+    setFeedbackHistory((items) => [
+      { id: Date.now(), text, scope: ruleScope },
+      ...items,
+    ]);
     showToast(`Замечание сохранено ${scopeLabel}`);
     setFeedbackText("");
     setFeedbackOpen(false);
@@ -985,22 +1052,22 @@ export default function Home() {
         <button className="button button--primary" onClick={() => setFeedbackOpen(true)}>Добавить правило</button>,
       )}
       <div className="memory-overview">
-        <div className="card"><span>Активных правил</span><strong>{rules.filter((rule) => rule.enabled).length}</strong><small>1 отключено</small></div>
-        <div className="card"><span>Замечаний учтено</span><strong>12</strong><small>за весь проект</small></div>
+        <div className="card"><span>Активных правил</span><strong>{agentRules.filter((rule) => rule.enabled).length}</strong><small>{agentRules.filter((rule) => !rule.enabled).length} отключено</small></div>
+        <div className="card"><span>Замечаний учтено</span><strong>{feedbackCount}</strong><small>за весь проект</small></div>
         <div className="card"><span>Skills используют</span><strong>7</strong><small>одну память</small></div>
       </div>
       <div className="memory-layout">
         <section className="card rules-card">
           <div className="card-header"><div><div className="card-kicker">Изученные предпочтения</div><h2>Правила проекта</h2></div><Status tone="ready">Синхронизировано</Status></div>
           <div className="rules-list">
-            {rules.map((rule) => (
+            {agentRules.map((rule) => (
               <div className={`rule-row ${!rule.enabled ? "is-disabled" : ""}`} key={rule.id}>
                 <button
                   className={`switch ${rule.enabled ? "is-on" : ""}`}
                   role="switch"
                   aria-checked={rule.enabled}
                   aria-label={`${rule.enabled ? "Отключить" : "Включить"} правило ${rule.title}`}
-                  onClick={() => setRules((items) => items.map((item) => item.id === rule.id ? { ...item, enabled: !item.enabled } : item))}
+                  onClick={() => setAgentRules((items) => items.map((item) => item.id === rule.id ? { ...item, enabled: !item.enabled } : item))}
                 ><span /></button>
                 <div><strong>{rule.title}</strong><p>{rule.detail}</p><small>{rule.scope}</small></div>
                 <button className="rule-edit" onClick={() => showToast("Редактор правила будет добавлен после MVP")}>Изменить</button>
@@ -1010,6 +1077,7 @@ export default function Home() {
         </section>
         <aside className="card memory-log">
           <div className="card-kicker">История обучения</div><h2>Последние изменения</h2>
+          {feedbackHistory.map((item) => <div className="timeline-item" key={item.id}><span>Только что · {item.scope}</span><strong>{item.text}</strong><p>Источник: подтверждённое замечание пользователя.</p></div>)}
           <div className="timeline-item"><span>Сегодня · 10:42</span><strong>Добавлено правило о кликбейте</strong><p>Источник: замечание к варианту заголовка.</p></div>
           <div className="timeline-item"><span>Сегодня · 10:18</span><strong>Обновлён портрет аудитории</strong><p>На основе 20 каналов и 8 422 публикаций.</p></div>
           <div className="timeline-item"><span>Сегодня · 09:56</span><strong>Создан стиль изображений</strong><p>Спокойные цвета, естественный свет, без текста.</p></div>
