@@ -1,4 +1,344 @@
-// Intentionally empty by default.
-// Add Drizzle tables here when the site actually needs a database.
-// See examples/d1/db/schema.ts for an opt-in example.
-export {};
+import { index, integer, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
+
+export const projects = sqliteTable(
+  "projects",
+  {
+    id: text("id").primaryKey(),
+    slug: text("slug").notNull(),
+    name: text("name").notNull(),
+    niche: text("niche").notNull(),
+    platform: text("platform").notNull().default("dzen"),
+    status: text("status").notNull(),
+    filterMinViews: integer("filter_min_views").notNull().default(1000),
+    analysisWeighting: text("analysis_weighting").notNull().default("raw"),
+    sourceLabel: text("source_label").notNull(),
+    proteusProfileId: text("proteus_profile_id"),
+    expectedAccount: text("expected_account"),
+    channelUrl: text("channel_url"),
+    createdAt: text("created_at").notNull(),
+    updatedAt: text("updated_at").notNull(),
+  },
+  (table) => [uniqueIndex("projects_slug_uidx").on(table.slug)],
+);
+
+export const competitorSnapshots = sqliteTable(
+  "competitor_snapshots",
+  {
+    id: text("id").primaryKey(),
+    projectId: text("project_id")
+      .notNull()
+      .references(() => projects.id, { onDelete: "cascade" }),
+    version: integer("version").notNull(),
+    sourceLabel: text("source_label").notNull(),
+    fetchedAt: text("fetched_at").notNull(),
+    nextRefreshAt: text("next_refresh_at").notNull(),
+    status: text("status").notNull(),
+    isSuccessful: integer("is_successful", { mode: "boolean" }).notNull().default(false),
+    articleCount: integer("article_count").notNull().default(0),
+    qualifiedCount: integer("qualified_count").notNull().default(0),
+    analyzedChannelCount: integer("analyzed_channel_count").notNull().default(0),
+    baseSnapshotId: text("base_snapshot_id"),
+    lastError: text("last_error"),
+    metadataJson: text("metadata_json").notNull().default("{}"),
+    createdAt: text("created_at").notNull(),
+  },
+  (table) => [
+    uniqueIndex("competitor_snapshots_project_version_uidx").on(
+      table.projectId,
+      table.version,
+    ),
+    index("competitor_snapshots_project_fetched_idx").on(
+      table.projectId,
+      table.fetchedAt,
+    ),
+  ],
+);
+
+export const channels = sqliteTable(
+  "channels",
+  {
+    id: text("id").primaryKey(),
+    projectId: text("project_id")
+      .notNull()
+      .references(() => projects.id, { onDelete: "cascade" }),
+    slug: text("slug").notNull(),
+    name: text("name").notNull(),
+    url: text("url").notNull(),
+    catalogRank: integer("catalog_rank"),
+    subscriberCount: integer("subscriber_count"),
+    views30d: integer("views_30d"),
+    sourceLabel: text("source_label").notNull(),
+    sourceUpdatedAt: text("source_updated_at"),
+    createdAt: text("created_at").notNull(),
+    updatedAt: text("updated_at").notNull(),
+  },
+  (table) => [
+    uniqueIndex("channels_project_slug_uidx").on(table.projectId, table.slug),
+    uniqueIndex("channels_project_url_uidx").on(table.projectId, table.url),
+    index("channels_catalog_rank_idx").on(table.projectId, table.catalogRank),
+  ],
+);
+
+export const snapshotChannels = sqliteTable(
+  "snapshot_channels",
+  {
+    id: text("id").primaryKey(),
+    snapshotId: text("snapshot_id")
+      .notNull()
+      .references(() => competitorSnapshots.id, { onDelete: "cascade" }),
+    channelId: text("channel_id")
+      .notNull()
+      .references(() => channels.id, { onDelete: "cascade" }),
+    articleCount: integer("article_count").notNull(),
+    averageViews: integer("average_views").notNull(),
+    medianViews: integer("median_views").notNull(),
+    qualifiedCount: integer("qualified_count").notNull(),
+    maxViews: integer("max_views").notNull(),
+    subscriberCount: integer("subscriber_count"),
+    views30d: integer("views_30d"),
+    fetchedAt: text("fetched_at").notNull(),
+    status: text("status").notNull(),
+    error: text("error"),
+  },
+  (table) => [
+    uniqueIndex("snapshot_channels_snapshot_channel_uidx").on(
+      table.snapshotId,
+      table.channelId,
+    ),
+    index("snapshot_channels_snapshot_idx").on(table.snapshotId),
+  ],
+);
+
+export const articles = sqliteTable(
+  "articles",
+  {
+    id: text("id").primaryKey(),
+    projectId: text("project_id")
+      .notNull()
+      .references(() => projects.id, { onDelete: "cascade" }),
+    snapshotId: text("snapshot_id")
+      .notNull()
+      .references(() => competitorSnapshots.id, { onDelete: "cascade" }),
+    channelId: text("channel_id")
+      .notNull()
+      .references(() => channels.id, { onDelete: "cascade" }),
+    externalId: text("external_id").notNull(),
+    title: text("title").notNull(),
+    url: text("url").notNull(),
+    views: integer("views").notNull(),
+    publishedAt: text("published_at"),
+    sourceLabel: text("source_label").notNull(),
+    createdAt: text("created_at").notNull(),
+  },
+  (table) => [
+    uniqueIndex("articles_snapshot_url_uidx").on(table.snapshotId, table.url),
+    index("articles_snapshot_views_idx").on(table.snapshotId, table.views),
+    index("articles_snapshot_channel_idx").on(table.snapshotId, table.channelId),
+  ],
+);
+
+export const topicClusters = sqliteTable(
+  "topic_clusters",
+  {
+    id: text("id").primaryKey(),
+    projectId: text("project_id")
+      .notNull()
+      .references(() => projects.id, { onDelete: "cascade" }),
+    snapshotId: text("snapshot_id")
+      .notNull()
+      .references(() => competitorSnapshots.id, { onDelete: "cascade" }),
+    key: text("key").notNull(),
+    label: text("label").notNull(),
+    articleCount: integer("article_count").notNull(),
+    qualifiedCount: integer("qualified_count").notNull(),
+    totalViews: integer("total_views").notNull(),
+    averageViews: integer("average_views").notNull(),
+    maxViews: integer("max_views").notNull(),
+    sortOrder: integer("sort_order").notNull(),
+    keywordsJson: text("keywords_json").notNull(),
+  },
+  (table) => [
+    uniqueIndex("topic_clusters_snapshot_key_uidx").on(table.snapshotId, table.key),
+    index("topic_clusters_snapshot_order_idx").on(table.snapshotId, table.sortOrder),
+  ],
+);
+
+export const articleTopics = sqliteTable(
+  "article_topics",
+  {
+    id: text("id").primaryKey(),
+    snapshotId: text("snapshot_id")
+      .notNull()
+      .references(() => competitorSnapshots.id, { onDelete: "cascade" }),
+    articleId: text("article_id")
+      .notNull()
+      .references(() => articles.id, { onDelete: "cascade" }),
+    clusterId: text("cluster_id")
+      .notNull()
+      .references(() => topicClusters.id, { onDelete: "cascade" }),
+    confidencePermille: integer("confidence_permille").notNull(),
+    method: text("method").notNull(),
+    matchedTermsJson: text("matched_terms_json").notNull(),
+  },
+  (table) => [
+    uniqueIndex("article_topics_article_cluster_uidx").on(table.articleId, table.clusterId),
+    index("article_topics_snapshot_cluster_idx").on(table.snapshotId, table.clusterId),
+  ],
+);
+
+export const projectRules = sqliteTable(
+  "project_rules",
+  {
+    id: text("id").primaryKey(),
+    projectId: text("project_id")
+      .notNull()
+      .references(() => projects.id, { onDelete: "cascade" }),
+    title: text("title").notNull(),
+    detail: text("detail").notNull(),
+    scope: text("scope").notNull(),
+    enabled: integer("enabled", { mode: "boolean" }).notNull().default(true),
+    source: text("source").notNull(),
+    createdAt: text("created_at").notNull(),
+    updatedAt: text("updated_at").notNull(),
+  },
+  (table) => [index("project_rules_project_updated_idx").on(table.projectId, table.updatedAt)],
+);
+
+export const feedbackProposals = sqliteTable(
+  "feedback_proposals",
+  {
+    id: text("id").primaryKey(),
+    projectId: text("project_id")
+      .notNull()
+      .references(() => projects.id, { onDelete: "cascade" }),
+    text: text("text").notNull(),
+    interpretedTitle: text("interpreted_title").notNull(),
+    interpretedDetail: text("interpreted_detail").notNull(),
+    scope: text("scope").notNull(),
+    affectedAreasJson: text("affected_areas_json").notNull(),
+    status: text("status").notNull(),
+    createdAt: text("created_at").notNull(),
+    confirmedAt: text("confirmed_at"),
+  },
+  (table) => [index("feedback_proposals_project_status_idx").on(table.projectId, table.status)],
+);
+
+export const channelBrands = sqliteTable(
+  "channel_brands",
+  {
+    id: text("id").primaryKey(),
+    projectId: text("project_id")
+      .notNull()
+      .references(() => projects.id, { onDelete: "cascade" }),
+    name: text("name").notNull(),
+    description: text("description").notNull(),
+    selectedAvatarKey: text("selected_avatar_key").notNull(),
+    avatarPrompt: text("avatar_prompt").notNull().default(""),
+    avatarOptionsJson: text("avatar_options_json").notNull(),
+    sourceLabel: text("source_label").notNull(),
+    createdAt: text("created_at").notNull(),
+    updatedAt: text("updated_at").notNull(),
+  },
+  (table) => [uniqueIndex("channel_brands_project_uidx").on(table.projectId)],
+);
+
+export const calendarItems = sqliteTable(
+  "calendar_items",
+  {
+    id: text("id").primaryKey(),
+    projectId: text("project_id")
+      .notNull()
+      .references(() => projects.id, { onDelete: "cascade" }),
+    snapshotId: text("snapshot_id").references(() => competitorSnapshots.id, {
+      onDelete: "set null",
+    }),
+    title: text("title").notNull(),
+    formula: text("formula"),
+    advice: text("advice"),
+    status: text("status").notNull(),
+    scheduledAt: text("scheduled_at"),
+    sourceOrder: integer("source_order"),
+    factCheckStatus: text("fact_check_status").notNull().default("required"),
+    riskFlagsJson: text("risk_flags_json").notNull().default("[]"),
+    sourceLabel: text("source_label").notNull(),
+    createdAt: text("created_at").notNull(),
+    updatedAt: text("updated_at").notNull(),
+  },
+  (table) => [index("calendar_items_project_schedule_idx").on(table.projectId, table.scheduledAt)],
+);
+
+export const costEvents = sqliteTable(
+  "cost_events",
+  {
+    id: text("id").primaryKey(),
+    projectId: text("project_id")
+      .notNull()
+      .references(() => projects.id, { onDelete: "cascade" }),
+    action: text("action").notNull(),
+    role: text("role").notNull(),
+    provider: text("provider"),
+    model: text("model"),
+    inputTokens: integer("input_tokens").notNull().default(0),
+    outputTokens: integer("output_tokens").notNull().default(0),
+    costMicrounits: integer("cost_microunits").notNull().default(0),
+    currency: text("currency").notNull().default("RUB"),
+    metadataJson: text("metadata_json").notNull().default("{}"),
+    createdAt: text("created_at").notNull(),
+  },
+  (table) => [index("cost_events_project_created_idx").on(table.projectId, table.createdAt)],
+);
+
+export const projectArtifacts = sqliteTable(
+  "project_artifacts",
+  {
+    id: text("id").primaryKey(),
+    projectId: text("project_id")
+      .notNull()
+      .references(() => projects.id, { onDelete: "cascade" }),
+    snapshotId: text("snapshot_id").references(() => competitorSnapshots.id, {
+      onDelete: "cascade",
+    }),
+    kind: text("kind").notNull(),
+    fileName: text("file_name").notNull(),
+    mimeType: text("mime_type").notNull(),
+    contentText: text("content_text"),
+    checksum: text("checksum"),
+    sourceLabel: text("source_label").notNull(),
+    createdAt: text("created_at").notNull(),
+  },
+  (table) => [
+    uniqueIndex("project_artifacts_snapshot_kind_uidx").on(
+      table.snapshotId,
+      table.kind,
+    ),
+    index("project_artifacts_project_kind_idx").on(table.projectId, table.kind),
+  ],
+);
+
+export const channelRefreshChecks = sqliteTable(
+  "channel_refresh_checks",
+  {
+    id: text("id").primaryKey(),
+    projectId: text("project_id")
+      .notNull()
+      .references(() => projects.id, { onDelete: "cascade" }),
+    snapshotId: text("snapshot_id")
+      .notNull()
+      .references(() => competitorSnapshots.id, { onDelete: "cascade" }),
+    channelId: text("channel_id")
+      .notNull()
+      .references(() => channels.id, { onDelete: "cascade" }),
+    checkedAt: text("checked_at").notNull(),
+    status: text("status").notNull(),
+    httpStatus: integer("http_status"),
+    finalUrl: text("final_url"),
+    pageTitle: text("page_title"),
+    canonicalUrl: text("canonical_url"),
+    subscriberCount: integer("subscriber_count"),
+    contentHash: text("content_hash"),
+    etag: text("etag"),
+    lastModified: text("last_modified"),
+    error: text("error"),
+  },
+  (table) => [index("channel_refresh_checks_snapshot_idx").on(table.snapshotId)],
+);

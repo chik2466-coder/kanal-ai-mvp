@@ -48,3 +48,14 @@ dev.stderr.log
 launcher.error.log
 /proteus-gui-journey-*/
 /proteus-workspace-journey-*/
+
+# Authorized source archives stay local; the app exports project-scoped data
+# from D1 and must not publish the original Dzen Guru bundles.
+/data/seed/history/source-bundle.zip
+/data/seed/history/avatar-selected.jpg
+/data/seed/history/dictionary.pdf
+/public/downloads/history/history-source-bundle.zip
+/public/downloads/history/*.csv
+/public/downloads/history/*.json
+/public/downloads/history/*.md
+/public/downloads/history/*.txt

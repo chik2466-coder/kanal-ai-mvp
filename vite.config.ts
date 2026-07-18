@@ -11,6 +11,23 @@ const { d1, r2 } = hostingConfig;
 // macOS Seatbelt blocks FSEvents, so Codex previews need polling for HMR.
 const isCodexSeatbeltSandbox = process.env.CODEX_SANDBOX === "seatbelt";
 
+// The workspace also contains large research exports and recorded browser
+// journeys. They are runtime data, not source code, and some files may be held
+// open by desktop applications. Excluding them keeps HMR focused on the site
+// and prevents Windows watcher errors such as EBUSY.
+const ignoredWorkspaceData = [
+  "**/.git/**",
+  "**/.next/**",
+  "**/.vinext/**",
+  "**/.wrangler/**",
+  "**/dist/**",
+  "**/examples/**",
+  "**/node_modules/**",
+  "**/outputs/**",
+  "**/proteus-gui-journey-*/**",
+  "**/work/**",
+];
+
 const localBindingConfig = {
   main: "./worker/index.ts",
   compatibility_flags: ["nodejs_compat"],
@@ -43,10 +60,19 @@ export default defineConfig(async () => {
   // Wrangler snapshots its log path while the Cloudflare plugin is imported.
   const { cloudflare } = await import("@cloudflare/vite-plugin");
 
+  const watch = {
+    ignored: ignoredWorkspaceData,
+    ...(isCodexSeatbeltSandbox
+      ? { useFsEvents: false, usePolling: true }
+      : {}),
+  };
+
   return {
-    server: isCodexSeatbeltSandbox
-      ? { watch: { useFsEvents: false, usePolling: true } }
-      : undefined,
+    server: {
+      port: 5173,
+      strictPort: true,
+      watch,
+    },
     plugins: [
       vinext(),
       sites(),

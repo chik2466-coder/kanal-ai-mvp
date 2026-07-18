@@ -12,7 +12,7 @@
     "resolveJsonModule": true,
     "isolatedModules": true,
     "jsx": "react-jsx",
-    "incremental": true,
+    "types": ["node", "@cloudflare/workers-types"],
     "plugins": [
       {
         "name": "next"
@@ -24,11 +24,23 @@
   },
   "include": [
     "next-env.d.ts",
-    "**/*.ts",
-    "**/*.tsx",
+    "app/**/*.ts",
+    "app/**/*.tsx",
+    "build/**/*.ts",
+    "db/**/*.ts",
+    "lib/**/*.ts",
+    "types/**/*.d.ts",
+    "worker/**/*.ts",
+    "*.config.ts",
     ".next/types/**/*.ts",
-    ".next/dev/types/**/*.ts",
-    "**/*.mts"
+    ".next/dev/types/**/*.ts"
   ],
-  "exclude": ["node_modules"]
+  "exclude": [
+    "node_modules",
+    "dist",
+    "outputs",
+    "work",
+    "examples",
+    "proteus-gui-journey-*"
+  ]
 }

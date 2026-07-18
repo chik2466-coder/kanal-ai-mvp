@@ -1,0 +1,52 @@
+{
+  "schemaVersion": "1.0.0",
+  "project": {
+    "id": "history",
+    "slug": "history",
+    "name": "История для любознательных",
+    "niche": "Научно-популярная история",
+    "platform": "dzen",
+    "status": "ready_for_channel_creation",
+    "createdAt": "2026-07-16T00:00:00+03:00"
+  },
+  "source": {
+    "provider": "Dzen Guru",
+    "label": "Dzen Guru test-drive days 1-2",
+    "catalogUpdatedAt": "2026-07-07T09:00:00+03:00",
+    "capturedAt": "2026-07-16T00:00:00+03:00",
+    "corpusWindowDays": 90,
+    "publishedAtAvailable": false,
+    "viewsCapturedAtAvailable": false
+  },
+  "niche": {
+    "id": "history",
+    "label": "Научно-популярная история",
+    "catalogChannelCount": 185,
+    "potentialScore": 54,
+    "estimatedIncomeRub": 161000,
+    "monthlyGrowthRate": 0.027,
+    "algorithmReachMultiplier": 31,
+    "entryDifficulty": 108,
+    "caveat": "Оценки Dzen Guru являются моделью и не гарантируют доход."
+  },
+  "filter": {
+    "minimumViews": 1000
+  },
+  "dictionary": {
+    "headlineCount": 317,
+    "minimumViews": 1016,
+    "maximumViews": 97439,
+    "averageViews": 11310,
+    "medianViews": 4826,
+    "p25Views": 2053,
+    "p75Views": 14023,
+    "p90Views": 29441
+  },
+  "brand": {
+    "name": "История для любознательных",
+    "description": "Каждый день мы предлагаем вам интересные факты из истории, которые изменят ваше представление о прошлом. Узнайте больше, чем знали раньше.",
+    "selectedAvatarKey": "avatar-selected",
+    "selectedAvatarFileName": "avatar-selected.jpg",
+    "recommendedAvatarKey": "avatar-4"
+  }
+}

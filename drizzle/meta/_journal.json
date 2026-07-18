@@ -1,5 +1,20 @@
 {
   "version": "7",
   "dialect": "sqlite",
-  "entries": []
+  "entries": [
+    {
+      "idx": 0,
+      "version": "6",
+      "when": 1784208665253,
+      "tag": "0000_redundant_star_brand",
+      "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "6",
+      "when": 1784210070851,
+      "tag": "0001_cloudy_the_call",
+      "breakpoints": true
+    }
+  ]
 }
