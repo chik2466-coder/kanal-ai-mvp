@@ -1,21 +1,43 @@
 import assert from "node:assert/strict";
-import { access, readFile } from "node:fs/promises";
+import { access, readdir, readFile } from "node:fs/promises";
+import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { Miniflare } from "miniflare";
 
 const workerPath = new URL("../dist/server/index.js", import.meta.url);
+const serverRoot = fileURLToPath(new URL("../dist/server/", import.meta.url));
 let worker;
 
-test.before(() => {
+async function collectJavaScriptModules(directory) {
+  const modules = [];
+  const entries = await readdir(directory, { withFileTypes: true });
+  for (const entry of entries) {
+    const path = join(directory, entry.name);
+    if (entry.isDirectory()) {
+      modules.push(...await collectJavaScriptModules(path));
+    } else if (entry.isFile() && entry.name.endsWith(".js")) {
+      modules.push(path);
+    }
+  }
+  return modules;
+}
+
+test.before(async () => {
+  const paths = await collectJavaScriptModules(serverRoot);
+  paths.sort((left, right) => {
+    const entry = fileURLToPath(workerPath);
+    if (left === entry) return -1;
+    if (right === entry) return 1;
+    return left.localeCompare(right);
+  });
   worker = new Miniflare({
     compatibilityDate: "2026-05-22",
     compatibilityFlags: ["nodejs_compat"],
     d1Databases: ["DB"],
-    modules: true,
-    modulesRules: [{ type: "ESModule", include: ["**/*.js"] }],
-    scriptPath: fileURLToPath(workerPath),
+    modulesRoot: serverRoot,
+    modules: paths.map((path) => ({ type: "ESModule", path })),
     // A deterministic login page lets the refresh test prove that an
     // incomplete/authenticated source never replaces the active snapshot.
     outboundService: async () =>
@@ -56,7 +78,7 @@ async function postProjectAction(projectId, payload) {
   });
 }
 
-test("server-renders the Russian KANAL/AI application shell", async () => {
+test("server-renders the Russian all-channel dashboard at the root route", async () => {
   const response = await request("/", { headers: { accept: "text/html" } });
   assert.equal(response.status, 200);
   assert.match(response.headers.get("content-type") ?? "", /^text\/html\b/i);
@@ -64,8 +86,42 @@ test("server-renders the Russian KANAL/AI application shell", async () => {
   const html = await response.text();
   assert.match(html, /<html lang="ru">/i);
   assert.match(html, /<title>КАНАЛ\/AI — редакционная система для Дзена<\/title>/i);
-  assert.match(html, /Загружаем проект «История»/);
+  assert.match(html, /Все каналы/);
+  assert.match(html, /История для любознательных/);
+  assert.match(html, /Средневековье без декораций/);
+  assert.match(html, /href="\/projects\/history"/);
+  assert.match(html, /href="\/projects\/medieval"/);
+  assert.doesNotMatch(html, /Загружаем проект «История»/);
   assert.doesNotMatch(html, /codex-preview|react-loading-skeleton|Starter Project/i);
+});
+
+test("project workspaces use dedicated routes and legacy query links redirect", async () => {
+  const history = await request("/projects/history", {
+    headers: { accept: "text/html" },
+  });
+  assert.equal(history.status, 200);
+  assert.match(await history.text(), /Загружаем проект «История»/);
+
+  const medieval = await request("/projects/medieval", {
+    headers: { accept: "text/html" },
+  });
+  assert.equal(medieval.status, 200);
+  assert.match(await medieval.text(), /Загружаем проект «Средневековье»/);
+
+  const legacy = await request("/?project=medieval", {
+    headers: { accept: "text/html" },
+    redirect: "manual",
+  });
+  assert.ok([307, 308].includes(legacy.status));
+  assert.equal(
+    new URL(legacy.headers.get("location"), "http://localhost").pathname,
+    "/projects/medieval",
+  );
+
+  const unknown = await request("/projects/not-a-project", {
+    headers: { accept: "text/html" },
+  });
+  assert.equal(unknown.status, 404);
 });
 
 test("initial D1 state preserves the complete Dzen Guru evidence set", async () => {
@@ -216,6 +272,14 @@ test("medieval project is seeded separately and every mutation stays project-sco
   assert.deepEqual(
     projects.body.projects.map((project) => project.id),
     ["history", "medieval"],
+  );
+  assert.equal(
+    projects.body.projects.find((project) => project.id === "history")?.articleCount,
+    1234,
+  );
+  assert.equal(
+    projects.body.projects.find((project) => project.id === "medieval")?.articleCount,
+    29,
   );
 
   const historyBefore = (await json("/api/projects/history")).body;
