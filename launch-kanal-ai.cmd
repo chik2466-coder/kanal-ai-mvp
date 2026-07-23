@@ -31,7 +31,7 @@ call :is_ready
 if not errorlevel 1 goto open_app
 
 del /q "dev.stdout.log" "dev.stderr.log" >nul 2>&1
-start "KANAL AI Server" /min cmd /c "cd /d ""%~dp0"" && npm.cmd run dev 1^>dev.stdout.log 2^>dev.stderr.log"
+start "KANAL AI Server" /min cmd /c "cd /d ""%~dp0"" && powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File ""%~dp0scripts\start-kanal-server.ps1"" 1^>dev.stdout.log 2^>dev.stderr.log"
 
 echo Starting KANAL AI...
 for /l %%I in (1,1,60) do (

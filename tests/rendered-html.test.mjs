@@ -9,6 +9,86 @@ import { Miniflare } from "miniflare";
 const workerPath = new URL("../dist/server/index.js", import.meta.url);
 const serverRoot = fileURLToPath(new URL("../dist/server/", import.meta.url));
 let worker;
+let blockedOffsiteRedirectFetches = 0;
+let blockedPassportRedirectFetches = 0;
+
+async function outboundFixture(request) {
+  const url = new URL(request.url);
+  if (url.hostname === "api.deepseek.com") {
+    if (request.headers.get("authorization") !== "Bearer unit-test-deepseek-key") {
+      return Response.json(
+        { error: { type: "authentication_error" } },
+        { status: 401 },
+      );
+    }
+    const payload = await request.json();
+    const userPrompt = payload.messages?.find(
+      (message) => message.role === "user",
+    )?.content;
+    const corpus = JSON.parse(
+      userPrompt.slice(userPrompt.lastIndexOf("\n\n") + 2),
+    );
+    const channelId = corpus.channels[0].id;
+    return Response.json({
+      id: "integration-request",
+      model: payload.model,
+      choices: [
+        {
+          finish_reason: "stop",
+          message: {
+            content: JSON.stringify({
+              executiveSummary: "Fixture analysis",
+              clusters: [
+                {
+                  key: "fixture-topic",
+                  label: "Fixture topic",
+                  rationale: "Fixture rationale",
+                  keywords: ["fixture"],
+                  channelIds: [channelId],
+                  opportunityScore: 75,
+                  saturationScore: 35,
+                },
+              ],
+              channelInsights: [
+                {
+                  channelId,
+                  positioning: "Fixture positioning",
+                  strengths: ["Fixture strength"],
+                  weaknesses: ["Fixture weakness"],
+                  repeatablePatterns: ["Fixture pattern"],
+                },
+              ],
+              opportunities: [
+                {
+                  title: "Fixture opportunity",
+                  rationale: "Fixture rationale",
+                  evidence: ["Fixture evidence"],
+                  competition: "medium",
+                  potentialScore: 72,
+                },
+              ],
+              risks: ["Fixture risk"],
+              recommendedClusterKeys: ["fixture-topic"],
+            }),
+          },
+        },
+      ],
+      usage: {
+        prompt_tokens: 1_000,
+        completion_tokens: 100,
+        total_tokens: 1_100,
+        prompt_cache_hit_tokens: 0,
+        prompt_cache_miss_tokens: 1_000,
+        completion_tokens_details: { reasoning_tokens: 20 },
+      },
+    });
+  }
+
+  return new Response(
+    "<!doctype html><title>Login</title><a href=\"/login?reason=session\">Login</a>",
+    { headers: { "content-type": "text/html; charset=utf-8" } },
+  );
+}
 
 async function collectJavaScriptModules(directory) {
   const modules = [];
@@ -36,15 +116,73 @@ test.before(async () => {
     compatibilityDate: "2026-05-22",
     compatibilityFlags: ["nodejs_compat"],
     d1Databases: ["DB"],
+    bindings: { DEEPSEEK_API_KEY: "unit-test-deepseek-key" },
     modulesRoot: serverRoot,
     modules: paths.map((path) => ({ type: "ESModule", path })),
     // A deterministic login page lets the refresh test prove that an
     // incomplete/authenticated source never replaces the active snapshot.
-    outboundService: async () =>
-      new Response(
+    outboundService: async (request) => {
+      const url = new URL(request.url);
+      if (url.hostname === "api.deepseek.com") {
+        return outboundFixture(request);
+      }
+      if (url.hostname === "127.0.0.1") {
+        blockedOffsiteRedirectFetches += 1;
+        return new Response("internal endpoint must never be reached");
+      }
+      if (url.hostname === "sso.passport.yandex.ru") {
+        blockedPassportRedirectFetches += 1;
+        return new Response("passport endpoint must never be fetched");
+      }
+      if (url.pathname === "/redirect-offsite") {
+        return new Response(null, {
+          status: 302,
+          headers: { location: "http://127.0.0.1/private" },
+        });
+      }
+      if (url.pathname === "/redirect-passport") {
+        return new Response(null, {
+          status: 302,
+          headers: {
+            location:
+              "https://sso.passport.yandex.ru/push?retpath=https%3A%2F%2Fdzen.ru%2Fid%2Ffixture",
+          },
+        });
+      }
+      if (url.pathname === "/oversized-channel-page") {
+        let chunks = 0;
+        return new Response(
+          new ReadableStream({
+            pull(controller) {
+              if (chunks >= 80) {
+                controller.close();
+                return;
+              }
+              chunks += 1;
+              controller.enqueue(new Uint8Array(65_536).fill(65));
+            },
+          }),
+          { headers: { "content-type": "text/html; charset=utf-8" } },
+        );
+      }
+      if (url.pathname === "/test-public-channel") {
+        return new Response(
+          `<!doctype html>
+           <html><head>
+             <title>Verified history channel | Дзен</title>
+             <link href="https://dzen.ru/test-public-channel" rel="canonical">
+             <meta content="https://cdn.example.test/channel.png" property="og:image">
+           </head><body>
+             <script type="application/json">{"subscribersCount":3287}</script>
+           </body></html>`,
+          { headers: { "content-type": "text/html; charset=utf-8", etag: '"public-v1"' } },
+        );
+      }
+      return new Response(
         '<!doctype html><title>Войти</title><a href="/login?reason=session">Авторизация</a>',
         { headers: { "content-type": "text/html; charset=utf-8" } },
-      ),
+      );
+    },
   });
 });
 
@@ -87,12 +225,39 @@ test("server-renders the Russian all-channel dashboard at the root route", async
   assert.match(html, /<html lang="ru">/i);
   assert.match(html, /<title>КАНАЛ\/AI — редакционная система для Дзена<\/title>/i);
   assert.match(html, /Все каналы/);
+  assert.match(html, /Добавить существующий канал/);
+  assert.match(html, /У меня уже есть канал в Дзене/);
   assert.match(html, /История для любознательных/);
   assert.match(html, /Средневековье без декораций/);
   assert.match(html, /href="\/projects\/history"/);
   assert.match(html, /href="\/projects\/medieval"/);
   assert.doesNotMatch(html, /Загружаем проект «История»/);
   assert.doesNotMatch(html, /codex-preview|react-loading-skeleton|Starter Project/i);
+});
+
+test("managed Dzen channels have a dedicated statistics workspace", async () => {
+  const response = await request("/channels/demo-channel", {
+    headers: { accept: "text/html" },
+  });
+  assert.equal(response.status, 200);
+  const html = await response.text();
+  assert.match(html, /Загружаем канал и статистику/);
+  assert.doesNotMatch(html, /0 подписчик|0 просмотр/iu);
+
+  const workspaceSource = await readFile(
+    new URL("../app/channels/[channelId]/workspace.tsx", import.meta.url),
+    "utf8",
+  );
+  assert.match(
+    workspaceSource,
+    /privateConnectionAvailable\s*===\s*true/u,
+    "the UI must require an explicit private-connection signal",
+  );
+  assert.doesNotMatch(
+    workspaceSource,
+    /sync\.status\s*!==\s*["']connection_required["']/u,
+    "an error status must never imply an authenticated cabinet",
+  );
 });
 
 test("project workspaces use dedicated routes and legacy query links redirect", async () => {
@@ -122,6 +287,190 @@ test("project workspaces use dedicated routes and legacy query links redirect", 
     headers: { accept: "text/html" },
   });
   assert.equal(unknown.status, 404);
+});
+
+test("dashboard subscriber aggregate stays unknown until a snapshot has a value", async () => {
+  const imported = await json("/api/channels", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      url: "https://dzen.ru/aggregate-unknown-channel",
+      name: "Unknown subscriber fixture",
+    }),
+  });
+  assert.equal(imported.response.status, 201);
+  assert.equal(imported.body.latestSnapshot, null);
+
+  const dashboard = await request("/", { headers: { accept: "text/html" } });
+  assert.equal(dashboard.status, 200);
+  const html = await dashboard.text();
+  assert.match(
+    html,
+    /channels-dashboard__totals[\s\S]*?<dt>Подписчики<\/dt><dd>—<\/dd>/u,
+  );
+  assert.doesNotMatch(
+    html,
+    /channels-dashboard__totals[\s\S]*?<dt>Подписчики<\/dt><dd>0<\/dd>/u,
+  );
+});
+
+test("existing Dzen channels import as dynamic projects with provenance-safe statistics", async () => {
+  const invalid = await json("/api/channels", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ url: "https://example.com/not-dzen" }),
+  });
+  assert.equal(invalid.response.status, 400);
+  assert.equal(invalid.body.error.code, "invalid_channel_url");
+  assert.equal(invalid.body.error.field, "url");
+
+  const imported = await json("/api/channels", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      url: "https://dzen.ru/test-public-channel?utm_source=acceptance",
+      name: "My existing Dzen channel",
+    }),
+  });
+  assert.equal(imported.response.status, 201);
+  assert.equal(imported.body.channel.name, "My existing Dzen channel");
+  assert.equal(imported.body.channel.url, "https://dzen.ru/test-public-channel");
+  assert.equal(imported.body.channel.projectId, imported.body.channel.id);
+  assert.equal(imported.body.channel.route, `/channels/${imported.body.channel.id}`);
+  assert.equal(imported.body.channel.status, "connection_required");
+  assert.equal(imported.body.sync.status, "connection_required");
+  assert.equal(imported.body.sync.privateConnectionAvailable, false);
+  assert.equal(imported.body.latestSnapshot.subscribers, 3287);
+  assert.equal(imported.body.latestSnapshot.views, null);
+  assert.equal(imported.body.latestSnapshot.publications, null);
+  assert.equal(imported.body.latestSnapshot.engagementRate, null);
+  assert.match(imported.body.sync.message, /Proteus/u);
+
+  const dashboardWithKnownSubscribers = await request("/", {
+    headers: { accept: "text/html" },
+  });
+  const dashboardHtml = await dashboardWithKnownSubscribers.text();
+  assert.match(
+    dashboardHtml,
+    /channels-dashboard__totals[\s\S]*?<dt>Подписчики<\/dt><dd>3\s*287<\/dd>/u,
+  );
+
+  const channelId = imported.body.channel.id;
+  const workspace = await request(imported.body.channel.route, {
+    headers: { accept: "text/html" },
+  });
+  assert.equal(workspace.status, 200);
+  assert.match(await workspace.text(), /Загружаем канал и статистику/u);
+
+  const listed = await json("/api/channels");
+  assert.equal(listed.response.status, 200);
+  assert.equal(
+    listed.body.channels.find((item) => item.channel.id === channelId)
+      ?.latestSnapshot.subscribers,
+    3287,
+  );
+
+  const dashboard = await json("/api/projects");
+  assert.equal(
+    dashboard.body.projects.some((project) => project.id === channelId),
+    false,
+    "imported channels have a dedicated list and must not produce a dead project card",
+  );
+
+  const stats = await json(`/api/channels/${channelId}/stats`);
+  assert.equal(stats.response.status, 200);
+  assert.equal(stats.body.snapshots.length, 1);
+  assert.equal(stats.body.snapshots[0].provider, "public_dzen");
+  assert.equal(stats.body.snapshots[0].completeness, "partial");
+
+  const synced = await json(`/api/channels/${channelId}/sync`, { method: "POST" });
+  assert.equal(synced.response.status, 200);
+  assert.equal(synced.body.sync.status, "connection_required");
+  assert.equal(synced.body.latestSnapshot.subscribers, 3287);
+
+  const duplicate = await json("/api/channels", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ url: "https://www.dzen.ru/test-public-channel/" }),
+  });
+  assert.equal(duplicate.response.status, 409);
+  assert.equal(duplicate.body.error.code, "channel_already_imported");
+  assert.equal(duplicate.body.error.field, "url");
+});
+
+test("private Dzen statistics fail closed when authorization is unavailable", async () => {
+  const imported = await json("/api/channels", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      url: "https://dzen.ru/channel-requires-login",
+      name: "Private cabinet channel",
+    }),
+  });
+  assert.equal(imported.response.status, 201);
+  assert.equal(imported.body.channel.status, "connection_required");
+  assert.equal(imported.body.sync.status, "connection_required");
+  assert.equal(imported.body.latestSnapshot, null);
+  assert.match(imported.body.sync.message, /авторизац|Proteus/iu);
+
+  const stats = await json(`/api/channels/${imported.body.channel.id}/stats`);
+  assert.equal(stats.response.status, 200);
+  assert.deepEqual(stats.body.snapshots, []);
+  assert.equal(stats.body.latestSnapshot, null);
+});
+
+test("public Dzen synchronization rejects offsite redirects before fetching them", async () => {
+  const imported = await json("/api/channels", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      url: "https://dzen.ru/redirect-offsite",
+      name: "Redirect safety fixture",
+    }),
+  });
+
+  assert.equal(imported.response.status, 201);
+  assert.equal(imported.body.channel.status, "error");
+  assert.equal(imported.body.sync.status, "error");
+  assert.equal(imported.body.sync.privateConnectionAvailable, false);
+  assert.equal(imported.body.latestSnapshot, null);
+  assert.equal(blockedOffsiteRedirectFetches, 0);
+});
+
+test("Yandex Passport redirects request authorization without fetching the SSO host", async () => {
+  const imported = await json("/api/channels", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      url: "https://dzen.ru/redirect-passport",
+      name: "Passport redirect fixture",
+    }),
+  });
+
+  assert.equal(imported.response.status, 201);
+  assert.equal(imported.body.channel.status, "connection_required");
+  assert.equal(imported.body.sync.status, "connection_required");
+  assert.equal(imported.body.sync.privateConnectionAvailable, false);
+  assert.equal(imported.body.latestSnapshot, null);
+  assert.match(imported.body.sync.message, /авторизац/iu);
+  assert.equal(blockedPassportRedirectFetches, 0);
+});
+
+test("public Dzen synchronization stops reading chunked HTML at the byte limit", async () => {
+  const imported = await json("/api/channels", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      url: "https://dzen.ru/oversized-channel-page",
+      name: "Response limit fixture",
+    }),
+  });
+
+  assert.equal(imported.response.status, 201);
+  assert.equal(imported.body.channel.status, "error");
+  assert.equal(imported.body.sync.status, "error");
+  assert.equal(imported.body.latestSnapshot, null);
+  assert.match(imported.body.sync.message, /5 МБ/u);
 });
 
 test("initial D1 state preserves the complete Dzen Guru evidence set", async () => {
@@ -479,6 +828,40 @@ test("medieval view filter regenerates dictionary statistics and exports atomica
   assert.equal(afterRestore.dictionary.summary.headlineCount, 29);
 });
 
+test("DeepSeek competitor analysis uses the compact active corpus and persists provider usage", async () => {
+  const analysis = await postProjectAction("medieval", {
+    action: "analyze_competitors_ai",
+    model: "deepseek-v4-pro",
+  });
+
+  assert.equal(analysis.response.status, 200);
+  assert.equal(analysis.body.result.provider, "deepseek");
+  assert.equal(analysis.body.result.model, "deepseek-v4-pro");
+  assert.equal(analysis.body.result.analysis.clusters[0].key, "fixture-topic");
+  assert.ok(analysis.body.result.corpus.channelCount > 0);
+  assert.ok(analysis.body.result.corpus.articleCount <= 4_000);
+  assert.deepEqual(analysis.body.result.usage, {
+    inputTokens: 1_000,
+    outputTokens: 100,
+    totalTokens: 1_100,
+    cachedInputTokens: 0,
+    uncachedInputTokens: 1_000,
+    reasoningTokens: 20,
+  });
+  assert.equal(analysis.body.result.cost.currency, "CNY");
+  assert.equal(analysis.body.result.cost.costMicrounits, 3_600);
+
+  const after = (await json("/api/projects/medieval")).body;
+  const event = after.costs.events.find(
+    (candidate) => candidate.action === "competitor_analysis",
+  );
+  assert.equal(event.provider, "deepseek");
+  assert.equal(event.model, "deepseek-v4-pro");
+  assert.equal(event.currency, "CNY");
+  assert.equal(event.costMicrounits, 3_600);
+  assert.doesNotMatch(JSON.stringify(event.metadata), /Fixture analysis/);
+});
+
 test("an authenticated/login response fails closed and preserves active data", async () => {
   const before = (await json("/api/projects/history")).body;
   const refresh = await postAction({ action: "refresh", force: true, limit: 1 });
@@ -514,6 +897,7 @@ test("packages hosting metadata, migrations, and user-facing assets", async () =
 
   await Promise.all([
     access(new URL("../dist/.openai/drizzle/0000_redundant_star_brand.sql", import.meta.url)),
+    access(new URL("../dist/.openai/drizzle/0002_lively_nebula.sql", import.meta.url)),
     access(new URL("../public/kanal-ai.ico", import.meta.url)),
     access(new URL("../public/kanal-ai.png", import.meta.url)),
     access(new URL("../public/og.png", import.meta.url)),

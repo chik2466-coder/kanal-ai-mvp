@@ -32,6 +32,7 @@ import {
   toggleMedievalRule,
 } from "./medieval-store";
 import { MEDIEVAL_PROJECT_ID } from "./medieval-seed";
+import { analyzeProjectCompetitors } from "./competitor-ai-service";
 
 export const PROJECT_IDS = ["history", MEDIEVAL_PROJECT_ID] as const;
 export type ProjectId = (typeof PROJECT_IDS)[number];
@@ -57,6 +58,27 @@ export async function runProjectAction(
   const projectId = requireProjectId(projectIdInput);
   const action = body.action;
   if (typeof action !== "string") throw new HistoryApiError("action is required.");
+
+  if (action === "analyze_competitors_ai") {
+    const requestedModel =
+      body.model === "deepseek-v4-flash" || body.model === "deepseek-v4-pro"
+        ? body.model
+        : undefined;
+    if (body.model !== undefined && requestedModel === undefined) {
+      throw new HistoryApiError(
+        "Unsupported DeepSeek model.",
+        400,
+        "unsupported_ai_model",
+      );
+    }
+    return {
+      action,
+      projectId,
+      result: await analyzeProjectCompetitors(projectId, {
+        model: requestedModel,
+      }),
+    };
+  }
 
   if (projectId === "history") {
     let result: unknown;

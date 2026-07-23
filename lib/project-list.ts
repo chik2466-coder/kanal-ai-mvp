@@ -1,4 +1,5 @@
 import { getD1 } from "../db";
+import { ensureChannelStatsSchema } from "./channel-store";
 import { initializeProjects } from "./project-store";
 
 export type ProjectSummary = {
@@ -17,6 +18,7 @@ export type ProjectSummary = {
 
 export async function getProjectSummaries(): Promise<ProjectSummary[]> {
   await initializeProjects();
+  await ensureChannelStatsSchema();
 
   const result = await getD1()
     .prepare(
@@ -50,6 +52,7 @@ export async function getProjectSummaries(): Promise<ProjectSummary[]> {
          (SELECT COUNT(*) FROM calendar_items ci
           WHERE ci.project_id = p.id AND ci.source_order IS NOT NULL) AS plan_count
        FROM projects p
+       WHERE p.channel_origin <> 'imported'
        ORDER BY p.created_at ASC, p.id ASC`,
     )
     .all<Record<string, unknown>>();

@@ -10,7 +10,9 @@
     "build": "vinext build",
     "start": "vinext start",
     "typecheck": "tsc --noEmit --pretty false",
-    "test": "npm run build && node --test tests/rendered-html.test.mjs",
+    "test": "npm run test:unit && npm run build && node --test tests/rendered-html.test.mjs",
+    "test:unit": "node --experimental-strip-types --test tests/deepseek-provider.unit.test.mjs",
+    "smoke:deepseek": "node --experimental-strip-types scripts/deepseek-smoke.mjs",
     "lint": "eslint . --ignore-pattern dist --ignore-pattern .next --ignore-pattern .vinext --ignore-pattern work --ignore-pattern outputs --ignore-pattern examples --ignore-pattern proteus-gui-journey-*",
     "db:generate": "drizzle-kit generate"
   },

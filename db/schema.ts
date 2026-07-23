@@ -15,10 +15,25 @@ export const projects = sqliteTable(
     proteusProfileId: text("proteus_profile_id"),
     expectedAccount: text("expected_account"),
     channelUrl: text("channel_url"),
+    channelOrigin: text("channel_origin").notNull().default("generated"),
+    dzenChannelId: text("dzen_channel_id"),
+    avatarUrl: text("avatar_url"),
+    statsProvider: text("stats_provider").notNull().default("public_dzen"),
+    syncStatus: text("sync_status").notNull().default("not_configured"),
+    syncMessage: text("sync_message"),
+    lastSyncStartedAt: text("last_sync_started_at"),
+    lastSyncFinishedAt: text("last_sync_finished_at"),
+    lastSyncSuccessAt: text("last_sync_success_at"),
+    nextSyncAt: text("next_sync_at"),
+    lastSyncError: text("last_sync_error"),
     createdAt: text("created_at").notNull(),
     updatedAt: text("updated_at").notNull(),
   },
-  (table) => [uniqueIndex("projects_slug_uidx").on(table.slug)],
+  (table) => [
+    uniqueIndex("projects_slug_uidx").on(table.slug),
+    uniqueIndex("projects_channel_url_uidx").on(table.channelUrl),
+    uniqueIndex("projects_dzen_channel_id_uidx").on(table.dzenChannelId),
+  ],
 );
 
 export const competitorSnapshots = sqliteTable(
@@ -341,4 +356,56 @@ export const channelRefreshChecks = sqliteTable(
     error: text("error"),
   },
   (table) => [index("channel_refresh_checks_snapshot_idx").on(table.snapshotId)],
+);
+
+export const channelSyncRuns = sqliteTable(
+  "channel_sync_runs",
+  {
+    id: text("id").primaryKey(),
+    projectId: text("project_id")
+      .notNull()
+      .references(() => projects.id, { onDelete: "cascade" }),
+    provider: text("provider").notNull(),
+    trigger: text("trigger").notNull(),
+    status: text("status").notNull(),
+    startedAt: text("started_at").notNull(),
+    finishedAt: text("finished_at"),
+    errorCode: text("error_code"),
+    message: text("message"),
+    metadataJson: text("metadata_json").notNull().default("{}"),
+  },
+  (table) => [
+    index("channel_sync_runs_project_started_idx").on(table.projectId, table.startedAt),
+  ],
+);
+
+export const channelStatsSnapshots = sqliteTable(
+  "channel_stats_snapshots",
+  {
+    id: text("id").primaryKey(),
+    projectId: text("project_id")
+      .notNull()
+      .references(() => projects.id, { onDelete: "cascade" }),
+    syncRunId: text("sync_run_id").references(() => channelSyncRuns.id, {
+      onDelete: "set null",
+    }),
+    provider: text("provider").notNull(),
+    completeness: text("completeness").notNull(),
+    subscriberCount: integer("subscriber_count"),
+    views: integer("views"),
+    publicationCount: integer("publication_count"),
+    engagementRateBasisPoints: integer("engagement_rate_basis_points"),
+    capturedAt: text("captured_at").notNull(),
+    sourceUpdatedAt: text("source_updated_at"),
+    provenanceJson: text("provenance_json").notNull().default("{}"),
+    rawJson: text("raw_json").notNull().default("{}"),
+  },
+  (table) => [
+    uniqueIndex("channel_stats_project_provider_captured_uidx").on(
+      table.projectId,
+      table.provider,
+      table.capturedAt,
+    ),
+    index("channel_stats_project_captured_idx").on(table.projectId, table.capturedAt),
+  ],
 );
