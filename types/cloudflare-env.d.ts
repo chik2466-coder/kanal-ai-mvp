@@ -5,5 +5,6 @@ declare namespace Cloudflare {
   interface Env {
     DB: D1Database;
     DEEPSEEK_API_KEY?: string;
+    KANAL_AI_STATS_IMPORT_SECRET?: string;
   }
 }

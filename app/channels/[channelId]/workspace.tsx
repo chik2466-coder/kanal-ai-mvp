@@ -8,6 +8,8 @@ type SyncStatus =
   | "syncing"
   | "ready"
   | "connected"
+  | "stale"
+  | "temporarily_unavailable"
   | "connection_required"
   | "error";
 
@@ -27,6 +29,29 @@ type Snapshot = {
   views?: number | null;
   publications?: number | null;
   engagementRate?: number | null;
+  realtime48hTotal?: number | null;
+  monetization?: {
+    status: "connected" | "not_connected" | "no_data";
+    incomeMinorUnits: number | null;
+    currency: string | null;
+  };
+  audienceStatus?: "ready" | "no_data" | "temporarily_unavailable" | null;
+  dataStatus?: SyncStatus;
+  provider?: string;
+  cabinetCollectedAt?: string | null;
+  fieldFreshness?: Record<
+    string,
+    {
+      state: string;
+      provider: string;
+      collectedAt: string;
+      authoritative: boolean;
+    }
+  >;
+  lastKnown?: Record<
+    string,
+    { value: number; provider: string; collectedAt: string }
+  >;
   capturedAt: string;
 };
 
@@ -35,6 +60,7 @@ type ChannelEnvelope = {
   sync: {
     status: SyncStatus;
     privateConnectionAvailable?: boolean;
+    profileBound?: boolean;
     message?: string;
     startedAt?: string | null;
     finishedAt?: string | null;
@@ -48,11 +74,45 @@ function formatNumber(value: number | null | undefined) {
   return new Intl.NumberFormat("ru-RU").format(value);
 }
 
-function formatPercent(value: number | null | undefined) {
-  if (value === null || value === undefined) return "—";
-  return `${new Intl.NumberFormat("ru-RU", {
-    maximumFractionDigits: 1,
-  }).format(value)}%`;
+function formatMoney(
+  valueMinor: number | null | undefined,
+  currency: string | null | undefined,
+) {
+  if (valueMinor === null || valueMinor === undefined || !currency) return "—";
+  return new Intl.NumberFormat("ru-RU", {
+    style: "currency",
+    currency,
+  }).format(valueMinor / 100);
+}
+
+function monetizationLabel(
+  status: "connected" | "not_connected" | "no_data" | undefined,
+) {
+  if (status === "connected") return "Подключена";
+  if (status === "not_connected") return "Не подключена";
+  return "—";
+}
+
+function audienceLabel(status: Snapshot["audienceStatus"]) {
+  if (status === "ready") return "Доступна";
+  if (status === "no_data") return "Нет данных";
+  if (status === "temporarily_unavailable") return "Временно недоступна";
+  return "—";
+}
+
+function metricNote(
+  snapshot: Snapshot | null | undefined,
+  field: string,
+  fallback: string,
+) {
+  const state = snapshot?.fieldFreshness?.[field]?.state;
+  if (state === "no_data") return "нет данных за текущий период";
+  if (state === "temporarily_unavailable") {
+    return snapshot?.lastKnown?.[field]
+      ? "временно недоступно; прошлое значение сохранено"
+      : "временно недоступно";
+  }
+  return fallback;
 }
 
 function formatDateTime(value: string | null | undefined) {
@@ -76,6 +136,11 @@ function statusPresentation(status: SyncStatus) {
     syncing: { label: "Загружаем статистику", tone: "running" },
     ready: { label: "Данные актуальны", tone: "ready" },
     connected: { label: "Профиль подключён", tone: "ready" },
+    stale: { label: "Данные устарели", tone: "attention" },
+    temporarily_unavailable: {
+      label: "Дзен временно недоступен",
+      tone: "attention",
+    },
     connection_required: {
       label: "Подключите профиль Дзена",
       tone: "attention",
@@ -293,29 +358,61 @@ export default function ExistingChannelWorkspace({
             <h2 id="stats-title">Статистика канала</h2>
           </div>
           <span>
-            Обновлено: {formatDateTime(snapshot?.capturedAt ?? data.sync.finishedAt)}
+            {hasPrivateConnection ? "Кабинет обновлён" : "Обновлено"}:{" "}
+            {formatDateTime(
+              snapshot?.cabinetCollectedAt ??
+                snapshot?.capturedAt ??
+                data.sync.finishedAt,
+            )}
           </span>
         </div>
         <div className="managed-channel__metric-grid">
           <article>
             <span>Подписчики</span>
             <strong>{formatNumber(snapshot?.subscribers)}</strong>
-            <small>публичные данные</small>
+            <small>{metricNote(snapshot, "subscribers", "последний актуальный источник")}</small>
           </article>
           <article className={needsProfile ? "is-locked" : ""}>
             <span>Публикации</span>
             <strong>{formatNumber(snapshot?.publications)}</strong>
-            <small>{needsProfile ? "нужен профиль Дзена" : "данные кабинета"}</small>
+            <small>
+              {needsProfile
+                ? "нужен профиль Дзена"
+                : metricNote(snapshot, "publications", "данные кабинета")}
+            </small>
           </article>
           <article className={needsProfile ? "is-locked" : ""}>
-            <span>Просмотры</span>
-            <strong>{formatNumber(snapshot?.views)}</strong>
-            <small>{needsProfile ? "нужен профиль Дзена" : "данные кабинета"}</small>
+            <span>За 48 часов</span>
+            <strong>{formatNumber(snapshot?.realtime48hTotal)}</strong>
+            <small>
+              {needsProfile
+                ? "нужен профиль Дзена"
+                : metricNote(
+                    snapshot,
+                    "realtime48hTotal",
+                    "суммарный показатель кабинета",
+                  )}
+            </small>
           </article>
           <article className={needsProfile ? "is-locked" : ""}>
-            <span>Вовлечённость</span>
-            <strong>{formatPercent(snapshot?.engagementRate)}</strong>
-            <small>{needsProfile ? "нужен профиль Дзена" : "данные кабинета"}</small>
+            <span>Монетизация</span>
+            <strong>{monetizationLabel(snapshot?.monetization?.status)}</strong>
+            <small>статус подключения</small>
+          </article>
+          <article className={needsProfile ? "is-locked" : ""}>
+            <span>Доход</span>
+            <strong>
+              {formatMoney(
+                snapshot?.monetization?.incomeMinorUnits,
+                snapshot?.monetization?.currency,
+              )}
+            </strong>
+            <small>{metricNote(snapshot, "income", "по данным кабинета")}</small>
+          </article>
+          <article className={needsProfile ? "is-locked" : ""}>
+            <span>Аудитория</span>
+            <strong>{audienceLabel(snapshot?.audienceStatus)}</strong>
+            <small>доступность отчёта</small>
           </article>
         </div>
         {needsProfile ? (
@@ -341,7 +438,7 @@ export default function ExistingChannelWorkspace({
                 <div key={`${item.capturedAt}:${index}`}>
                   <time>{formatDateTime(item.capturedAt)}</time>
                   <span>{formatNumber(item.subscribers)} подписчиков</span>
-                  <span>{formatNumber(item.views)} просмотров</span>
+                  <span>{formatNumber(item.realtime48hTotal)} за 48 часов</span>
                 </div>
               ),
             )}

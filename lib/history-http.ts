@@ -74,19 +74,30 @@ export function errorResponse(error: unknown) {
   );
 }
 
-export async function readJsonObject(request: Request) {
+export async function readJsonObject(
+  request: Request,
+  options: { maxBytes?: number } = {},
+) {
   const contentType = request.headers.get("content-type") ?? "";
   if (!contentType.toLocaleLowerCase("en-US").includes("application/json")) {
     throw new HistoryApiError("Content-Type must be application/json.", 415, "unsupported_media_type");
   }
-  const maxBytes = 6_000_000;
+  const maxBytes = options.maxBytes ?? 6_000_000;
   const declaredLength = Number(request.headers.get("content-length") ?? 0);
   if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
-    throw new HistoryApiError("Request body exceeds 6 MB.", 413, "payload_too_large");
+    throw new HistoryApiError(
+      `Request body exceeds ${formatByteLimit(maxBytes)}.`,
+      413,
+      "payload_too_large",
+    );
   }
   const text = await readBodyTextWithLimit(request.body, maxBytes);
   if (text === null) {
-    throw new HistoryApiError("Request body exceeds 6 MB.", 413, "payload_too_large");
+    throw new HistoryApiError(
+      `Request body exceeds ${formatByteLimit(maxBytes)}.`,
+      413,
+      "payload_too_large",
+    );
   }
   let parsed: unknown;
   try {
@@ -98,6 +109,12 @@ export async function readJsonObject(request: Request) {
     throw new HistoryApiError("Request body must be a JSON object.");
   }
   return parsed as Record<string, unknown>;
+}
+
+function formatByteLimit(bytes: number) {
+  if (bytes % 1_000_000 === 0) return `${bytes / 1_000_000} MB`;
+  if (bytes % 1_000 === 0) return `${bytes / 1_000} KB`;
+  return `${bytes} bytes`;
 }
 
 async function readBodyTextWithLimit(

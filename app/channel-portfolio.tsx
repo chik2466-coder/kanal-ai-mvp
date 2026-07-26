@@ -22,6 +22,8 @@ type ChannelSyncStatus =
   | "syncing"
   | "ready"
   | "connected"
+  | "stale"
+  | "temporarily_unavailable"
   | "connection_required"
   | "error";
 
@@ -114,6 +116,11 @@ function importedStatus(status: ChannelSyncStatus) {
     syncing: { label: "Обновляем данные", tone: "running" },
     ready: { label: "Статистика обновлена", tone: "ready" },
     connected: { label: "Канал подключён", tone: "ready" },
+    stale: { label: "Данные устарели", tone: "attention" },
+    temporarily_unavailable: {
+      label: "Дзен временно недоступен",
+      tone: "attention",
+    },
     connection_required: { label: "Подключите профиль Дзена", tone: "attention" },
     error: { label: "Ошибка синхронизации", tone: "failed" },
   };

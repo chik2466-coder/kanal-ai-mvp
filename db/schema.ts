@@ -26,6 +26,7 @@ export const projects = sqliteTable(
     lastSyncSuccessAt: text("last_sync_success_at"),
     nextSyncAt: text("next_sync_at"),
     lastSyncError: text("last_sync_error"),
+    profileBindingUpdatedAt: text("profile_binding_updated_at"),
     createdAt: text("created_at").notNull(),
     updatedAt: text("updated_at").notNull(),
   },
@@ -399,6 +400,14 @@ export const channelStatsSnapshots = sqliteTable(
     sourceUpdatedAt: text("source_updated_at"),
     provenanceJson: text("provenance_json").notNull().default("{}"),
     rawJson: text("raw_json").notNull().default("{}"),
+    dataStatus: text("data_status").notNull().default("ready"),
+    periodJson: text("period_json").notNull().default("{}"),
+    metricStatesJson: text("metric_states_json").notNull().default("{}"),
+    realtime48hTotal: integer("realtime_48h_total"),
+    monetizationStatus: text("monetization_status"),
+    incomeMinorUnits: integer("income_minor_units"),
+    incomeCurrency: text("income_currency"),
+    audienceStatus: text("audience_status"),
   },
   (table) => [
     uniqueIndex("channel_stats_project_provider_captured_uidx").on(
@@ -407,5 +416,28 @@ export const channelStatsSnapshots = sqliteTable(
       table.capturedAt,
     ),
     index("channel_stats_project_captured_idx").on(table.projectId, table.capturedAt),
+  ],
+);
+
+export const channelPrivateImportReceipts = sqliteTable(
+  "channel_private_import_receipts",
+  {
+    id: text("id").primaryKey(),
+    projectId: text("project_id")
+      .notNull()
+      .references(() => projects.id, { onDelete: "cascade" }),
+    operation: text("operation").notNull(),
+    idempotencyKeyHash: text("idempotency_key_hash").notNull(),
+    payloadSha256: text("payload_sha256").notNull(),
+    resourceId: text("resource_id"),
+    createdAt: text("created_at").notNull(),
+  },
+  (table) => [
+    uniqueIndex("channel_private_receipts_project_operation_key_uidx").on(
+      table.projectId,
+      table.operation,
+      table.idempotencyKeyHash,
+    ),
+    index("channel_private_receipts_created_idx").on(table.createdAt),
   ],
 );

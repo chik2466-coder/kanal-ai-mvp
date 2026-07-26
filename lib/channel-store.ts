@@ -1,4 +1,6 @@
 import channelSchemaMigration from "../drizzle/0002_lively_nebula.sql?raw";
+import privateStatsMigration from "../drizzle/0003_private_dzen_stats.sql?raw";
+import { env } from "cloudflare:workers";
 import { getD1 } from "../db";
 import { HistoryApiError, ensureHistoryInitialized } from "./history-store";
 
@@ -7,10 +9,13 @@ const PROTEUS_PROVIDER = "proteus_session";
 const MAX_HTML_BYTES = 5_000_000;
 const MAX_REDIRECTS = 5;
 const PUBLIC_SYNC_INTERVAL_MS = 24 * 60 * 60 * 1_000;
+const PRIVATE_PAYLOAD_MAX_BYTES = 32_000;
 
 export type ChannelStatus =
   | "checking"
   | "connected"
+  | "stale"
+  | "temporarily_unavailable"
   | "connection_required"
   | "syncing"
   | "error";
@@ -19,8 +24,19 @@ export type ChannelSyncStatus =
   | "checking"
   | "syncing"
   | "ready"
+  | "stale"
+  | "temporarily_unavailable"
   | "connection_required"
   | "error";
+
+export type ChannelDataStatus =
+  | "ready"
+  | "stale"
+  | "temporarily_unavailable"
+  | "connection_required"
+  | "error";
+
+export type MetricState = "value" | "no_data" | "temporarily_unavailable";
 
 export type ChannelSummary = {
   id: string;
@@ -33,11 +49,13 @@ export type ChannelSummary = {
   updatedAt: string;
   route: string;
   avatarUrl: string | null;
+  dzenChannelId: string;
 };
 
 export type ChannelSyncSummary = {
   status: ChannelSyncStatus;
   provider: string;
+  profileBound: boolean;
   privateConnectionAvailable: boolean;
   message: string | null;
   startedAt: string | null;
@@ -51,6 +69,36 @@ export type ChannelStatsSnapshot = {
   views: number | null;
   publications: number | null;
   engagementRate: number | null;
+  realtime48hTotal: number | null;
+  monetization: {
+    status: "connected" | "not_connected" | "no_data";
+    incomeMinorUnits: number | null;
+    currency: string | null;
+  };
+  audienceStatus: "ready" | "no_data" | "temporarily_unavailable" | null;
+  dataStatus: ChannelDataStatus;
+  period: Record<string, unknown>;
+  metricStates: Record<string, MetricState>;
+  provenance: Record<string, unknown>;
+  fieldFreshness: Record<
+    string,
+    {
+      state: string;
+      provider: string;
+      collectedAt: string;
+      authoritative: boolean;
+    }
+  >;
+  lastKnown: Record<
+    string,
+    {
+      value: number;
+      provider: string;
+      collectedAt: string;
+    }
+  >;
+  cabinetCollectedAt: string | null;
+  collectedAt: string;
   capturedAt: string;
   completeness: "partial" | "complete";
   provider: string;
@@ -79,6 +127,8 @@ type ProjectChannelRow = {
   next_sync_at: string | null;
   updated_at: string;
   proteus_profile_id: string | null;
+  dzen_channel_id: string | null;
+  profile_binding_updated_at: string | null;
 };
 
 type SnapshotRow = {
@@ -89,6 +139,59 @@ type SnapshotRow = {
   captured_at: string;
   completeness: string;
   provider: string;
+  data_status: string;
+  period_json: string;
+  metric_states_json: string;
+  realtime_48h_total: number | null;
+  monetization_status: string | null;
+  income_minor_units: number | null;
+  income_currency: string | null;
+  audience_status: string | null;
+  provenance_json: string;
+};
+
+type PrivateImportReceiptRow = {
+  payload_sha256: string;
+  resource_id: string | null;
+};
+
+type PrivateMetricInput = {
+  state: MetricState;
+  value: number | null;
+};
+
+type NormalizedPrivateSnapshot = {
+  collectedAt: string;
+  status: ChannelDataStatus;
+  period: {
+    kind: "realtime";
+    hours: 48;
+    from: string | null;
+    to: string | null;
+  };
+  subscribers: PrivateMetricInput;
+  publications: PrivateMetricInput;
+  realtime48h: {
+    state: MetricState;
+    total: number | null;
+    hours: 48;
+  };
+  monetization: {
+    status: "connected" | "not_connected" | "no_data";
+    income: {
+      state: MetricState;
+      valueMinor: number | null;
+      currency: string;
+    };
+  };
+  audience: {
+    status: "ready" | "no_data" | "temporarily_unavailable";
+  };
+  provenance: {
+    source: "dzen_studio_visible_ui";
+    collectorVersion: string | null;
+    page: "overview" | "statistics" | "monetization" | "audience" | "combined";
+  };
 };
 
 type AdapterMetrics = {
@@ -156,12 +259,15 @@ async function initializeChannelStatsSchema() {
     ["last_sync_success_at", "ALTER TABLE projects ADD COLUMN last_sync_success_at text;"],
     ["next_sync_at", "ALTER TABLE projects ADD COLUMN next_sync_at text;"],
     ["last_sync_error", "ALTER TABLE projects ADD COLUMN last_sync_error text;"],
+    ["profile_binding_updated_at", "ALTER TABLE projects ADD COLUMN profile_binding_updated_at text;"],
   ];
   const missingColumns = additions
     .filter(([name]) => !existing.has(name))
     .map(([, statement]) => statement);
   if (missingColumns.length > 0) {
-    await database.exec(missingColumns.join("\n"));
+    await database.batch(
+      missingColumns.map((statement) => database.prepare(statement)),
+    );
   }
 
   const idempotentCreates = channelSchemaMigration
@@ -174,9 +280,54 @@ async function initializeChannelStatsSchema() {
         .replace(/^CREATE UNIQUE INDEX `/u, "CREATE UNIQUE INDEX IF NOT EXISTS `")
         .replace(/^CREATE INDEX `/u, "CREATE INDEX IF NOT EXISTS `")
         .replace(/\s+/gu, " "),
-    )
-    .join("\n");
-  await database.exec(idempotentCreates);
+    );
+  if (idempotentCreates.length > 0) {
+    await database.batch(
+      idempotentCreates.map((statement) => database.prepare(statement)),
+    );
+  }
+
+  const snapshotColumns = await database
+    .prepare("PRAGMA table_info(channel_stats_snapshots)")
+    .all<{ name: string }>();
+  const existingSnapshotColumns = new Set(
+    snapshotColumns.results.map((column) => column.name),
+  );
+  const snapshotAdditions: Array<[string, string]> = [
+    ["data_status", "ALTER TABLE channel_stats_snapshots ADD COLUMN data_status text DEFAULT 'ready' NOT NULL;"],
+    ["period_json", "ALTER TABLE channel_stats_snapshots ADD COLUMN period_json text DEFAULT '{}' NOT NULL;"],
+    ["metric_states_json", "ALTER TABLE channel_stats_snapshots ADD COLUMN metric_states_json text DEFAULT '{}' NOT NULL;"],
+    ["realtime_48h_total", "ALTER TABLE channel_stats_snapshots ADD COLUMN realtime_48h_total integer;"],
+    ["monetization_status", "ALTER TABLE channel_stats_snapshots ADD COLUMN monetization_status text;"],
+    ["income_minor_units", "ALTER TABLE channel_stats_snapshots ADD COLUMN income_minor_units integer;"],
+    ["income_currency", "ALTER TABLE channel_stats_snapshots ADD COLUMN income_currency text;"],
+    ["audience_status", "ALTER TABLE channel_stats_snapshots ADD COLUMN audience_status text;"],
+  ];
+  const missingSnapshotColumns = snapshotAdditions
+    .filter(([name]) => !existingSnapshotColumns.has(name))
+    .map(([, statement]) => statement);
+  if (missingSnapshotColumns.length > 0) {
+    await database.batch(
+      missingSnapshotColumns.map((statement) => database.prepare(statement)),
+    );
+  }
+
+  const privateCreates = privateStatsMigration
+    .split("--> statement-breakpoint")
+    .map((statement) => statement.trim())
+    .filter((statement) => /^CREATE (?:TABLE|UNIQUE INDEX|INDEX) /u.test(statement))
+    .map((statement) =>
+      statement
+        .replace(/^CREATE TABLE `/u, "CREATE TABLE IF NOT EXISTS `")
+        .replace(/^CREATE UNIQUE INDEX `/u, "CREATE UNIQUE INDEX IF NOT EXISTS `")
+        .replace(/^CREATE INDEX `/u, "CREATE INDEX IF NOT EXISTS `")
+        .replace(/\s+/gu, " "),
+    );
+  if (privateCreates.length > 0) {
+    await database.batch(
+      privateCreates.map((statement) => database.prepare(statement)),
+    );
+  }
 }
 
 export async function importExistingChannel(input: Record<string, unknown>) {
@@ -252,6 +403,416 @@ export async function importExistingChannel(input: Record<string, unknown>) {
   return getChannelEnvelope(id);
 }
 
+export function getPrivateStatsPayloadLimit() {
+  return PRIVATE_PAYLOAD_MAX_BYTES;
+}
+
+export async function authorizePrivateStatsRequest(request: Request) {
+  const configuredSecret = env.KANAL_AI_STATS_IMPORT_SECRET;
+  if (typeof configuredSecret !== "string" || configuredSecret.length < 16) {
+    throw new HistoryApiError(
+      "Private statistics import is not configured.",
+      503,
+      "private_stats_import_not_configured",
+    );
+  }
+  const presentedSecret = request.headers.get("x-kanal-stats-secret");
+  if (
+    typeof presentedSecret !== "string" ||
+    presentedSecret.length > 1_024 ||
+    !(await constantTimeTextEqual(configuredSecret, presentedSecret))
+  ) {
+    throw new HistoryApiError(
+      "Private statistics import authorization failed.",
+      401,
+      "private_stats_unauthorized",
+    );
+  }
+  const idempotencyKey = request.headers.get("idempotency-key")?.trim() ?? "";
+  if (
+    idempotencyKey.length < 8 ||
+    idempotencyKey.length > 128 ||
+    !/^[\w.:/-]+$/u.test(idempotencyKey)
+  ) {
+    throw new HistoryApiError(
+      "A valid Idempotency-Key header is required.",
+      400,
+      "invalid_idempotency_key",
+    );
+  }
+  return idempotencyKey;
+}
+
+export async function bindPrivateStatsProfile(
+  projectIdInput: string,
+  input: Record<string, unknown>,
+  idempotencyKey: string,
+) {
+  await ensureChannelStatsSchema();
+  const projectId = validateChannelId(projectIdInput);
+  assertOnlyKeys(input, ["profileId", "dzenChannelId", "kanalChannelId"]);
+  const kanalChannelId = normalizeBoundedIdentifier(
+    input.kanalChannelId,
+    "kanalChannelId",
+    100,
+  );
+  if (kanalChannelId !== projectId) {
+    throw new HistoryApiError(
+      "The route channel and kanalChannelId do not match.",
+      409,
+      "kanal_channel_binding_mismatch",
+    );
+  }
+  const profileId = normalizeBoundedIdentifier(input.profileId, "profileId", 200);
+  const dzenChannelId = normalizeBoundedIdentifier(
+    input.dzenChannelId,
+    "dzenChannelId",
+    300,
+  );
+  const normalizedPayload = { profileId, dzenChannelId, kanalChannelId };
+  const payloadSha256 = await sha256Hex(canonicalJson(normalizedPayload));
+  const keyHash = await sha256Hex(idempotencyKey);
+  const database = getD1();
+  const project = await database
+    .prepare(
+      `SELECT id, dzen_channel_id, proteus_profile_id
+       FROM projects WHERE id = ? AND channel_url IS NOT NULL LIMIT 1`,
+    )
+    .bind(projectId)
+    .first<{
+      id: string;
+      dzen_channel_id: string | null;
+      proteus_profile_id: string | null;
+    }>();
+  if (!project) {
+    throw new HistoryApiError("Канал не найден.", 404, "channel_not_found");
+  }
+  assertDzenBinding(project.dzen_channel_id, dzenChannelId);
+  if (project.proteus_profile_id && project.proteus_profile_id !== profileId) {
+    throw new HistoryApiError(
+      "Channel is already bound to a different browser profile.",
+      409,
+      "profile_binding_conflict",
+    );
+  }
+  const existingReceipt = await findPrivateImportReceipt(
+    projectId,
+    "profile_binding",
+    keyHash,
+  );
+  if (existingReceipt) {
+    assertIdempotentPayload(existingReceipt, payloadSha256);
+    return privateOperationResponse(await getChannelEnvelope(projectId), true);
+  }
+
+  const now = new Date().toISOString();
+  const receiptId = await privateReceiptId(
+    projectId,
+    "profile_binding",
+    keyHash,
+  );
+  try {
+    await database.batch([
+      database
+        .prepare(
+          `INSERT INTO channel_private_import_receipts (
+            id, project_id, operation, idempotency_key_hash, payload_sha256,
+            resource_id, created_at
+          ) VALUES (?, ?, 'profile_binding', ?, ?, NULL, ?)`,
+        )
+        .bind(receiptId, projectId, keyHash, payloadSha256, now),
+      database
+        .prepare(
+          `UPDATE projects SET proteus_profile_id = ?, stats_provider = ?,
+            status = 'connection_required', sync_status = 'connection_required',
+            sync_message = ?, profile_binding_updated_at = ?, updated_at = ?
+           WHERE id = ?`,
+        )
+        .bind(
+          profileId,
+          PROTEUS_PROVIDER,
+          "Профиль браузера привязан. Ожидается первый безопасный снимок статистики кабинета.",
+          now,
+          now,
+          projectId,
+        ),
+    ]);
+  } catch (error) {
+    if (!isUniqueConstraintError(error)) throw error;
+    const racedReceipt = await findPrivateImportReceipt(
+      projectId,
+      "profile_binding",
+      keyHash,
+    );
+    if (!racedReceipt) throw error;
+    assertIdempotentPayload(racedReceipt, payloadSha256);
+    return privateOperationResponse(await getChannelEnvelope(projectId), true);
+  }
+  return privateOperationResponse(await getChannelEnvelope(projectId), false);
+}
+
+export async function importPrivateStatsSnapshot(
+  projectIdInput: string,
+  input: Record<string, unknown>,
+  idempotencyKey: string,
+) {
+  await ensureChannelStatsSchema();
+  const projectId = validateChannelId(projectIdInput);
+  assertOnlyKeys(input, [
+    "profileId",
+    "dzenChannelId",
+    "kanalChannelId",
+    "snapshot",
+  ]);
+  const kanalChannelId = normalizeBoundedIdentifier(
+    input.kanalChannelId,
+    "kanalChannelId",
+    100,
+  );
+  if (kanalChannelId !== projectId) {
+    throw new HistoryApiError(
+      "The route channel and kanalChannelId do not match.",
+      409,
+      "kanal_channel_binding_mismatch",
+    );
+  }
+  const profileId = normalizeBoundedIdentifier(input.profileId, "profileId", 200);
+  const dzenChannelId = normalizeBoundedIdentifier(
+    input.dzenChannelId,
+    "dzenChannelId",
+    300,
+  );
+  const snapshot = normalizePrivateSnapshot(input.snapshot);
+  const normalizedPayload = {
+    profileId,
+    dzenChannelId,
+    kanalChannelId,
+    snapshot,
+  };
+  const payloadSha256 = await sha256Hex(canonicalJson(normalizedPayload));
+  const keyHash = await sha256Hex(idempotencyKey);
+  const database = getD1();
+  const project = await database
+    .prepare(
+      `SELECT id, dzen_channel_id, proteus_profile_id
+       FROM projects WHERE id = ? AND channel_url IS NOT NULL LIMIT 1`,
+    )
+    .bind(projectId)
+    .first<{
+      id: string;
+      dzen_channel_id: string | null;
+      proteus_profile_id: string | null;
+    }>();
+  if (!project) {
+    throw new HistoryApiError("Канал не найден.", 404, "channel_not_found");
+  }
+  assertDzenBinding(project.dzen_channel_id, dzenChannelId);
+  if (!project.proteus_profile_id) {
+    throw new HistoryApiError(
+      "Bind the browser profile before importing private statistics.",
+      409,
+      "profile_binding_required",
+    );
+  }
+  if (project.proteus_profile_id !== profileId) {
+    throw new HistoryApiError(
+      "The snapshot profile does not match the channel binding.",
+      409,
+      "profile_binding_mismatch",
+    );
+  }
+  const existingReceipt = await findPrivateImportReceipt(
+    projectId,
+    "private_snapshot",
+    keyHash,
+  );
+  if (existingReceipt) {
+    assertIdempotentPayload(existingReceipt, payloadSha256);
+    if (existingReceipt.resource_id?.startsWith("ignored:not_newer:")) {
+      throw privateSnapshotNotNewer(
+        snapshot.collectedAt,
+        existingReceipt.resource_id.slice("ignored:not_newer:".length),
+      );
+    }
+    return privateOperationResponse(await getChannelEnvelope(projectId), true);
+  }
+
+  const receiptId = await privateReceiptId(
+    projectId,
+    "private_snapshot",
+    keyHash,
+  );
+  const snapshotId = `channel-private-${receiptId.slice(-48)}`;
+  const now = new Date().toISOString();
+  const latestPrivate = await database
+    .prepare(
+      `SELECT captured_at FROM channel_stats_snapshots
+       WHERE project_id = ? AND provider = ?
+       ORDER BY captured_at DESC, id DESC LIMIT 1`,
+    )
+    .bind(projectId, PROTEUS_PROVIDER)
+    .first<{ captured_at: string }>();
+  if (
+    latestPrivate &&
+    Date.parse(snapshot.collectedAt) <= Date.parse(latestPrivate.captured_at)
+  ) {
+    await storeIgnoredPrivateReceipt({
+      receiptId,
+      projectId,
+      keyHash,
+      payloadSha256,
+      latestCollectedAt: latestPrivate.captured_at,
+      createdAt: now,
+    });
+    throw privateSnapshotNotNewer(
+      snapshot.collectedAt,
+      latestPrivate.captured_at,
+    );
+  }
+  const projectStatus: ChannelStatus =
+    snapshot.status === "ready"
+      ? "connected"
+      : snapshot.status;
+  const message = privateSnapshotStatusMessage(snapshot.status);
+  const metricStates = {
+    subscribers: snapshot.subscribers.state,
+    publications: snapshot.publications.state,
+    views: snapshot.realtime48h.state,
+    realtime48h: snapshot.realtime48h.state,
+    income: snapshot.monetization.income.state,
+  };
+  const provenance = {
+    source: snapshot.provenance.source,
+    page: snapshot.provenance.page,
+    collectorVersion: snapshot.provenance.collectorVersion,
+    profileBinding: "verified",
+    transport: "server_secret",
+    payloadSha256,
+  };
+  const isSuccessful = snapshot.status === "ready" || snapshot.status === "stale";
+  let snapshotInserted = false;
+  try {
+    const persistenceResults = await database.batch([
+      database
+        .prepare(
+          `INSERT INTO channel_private_import_receipts (
+            id, project_id, operation, idempotency_key_hash, payload_sha256,
+            resource_id, created_at
+          ) VALUES (?, ?, 'private_snapshot', ?, ?, ?, ?)`,
+        )
+        .bind(
+          receiptId,
+          projectId,
+          keyHash,
+          payloadSha256,
+          snapshotId,
+          now,
+        ),
+      database
+        .prepare(
+          `INSERT INTO channel_stats_snapshots (
+            id, project_id, sync_run_id, provider, completeness, subscriber_count,
+            views, publication_count, engagement_rate_basis_points, captured_at,
+            source_updated_at, provenance_json, raw_json, data_status, period_json,
+            metric_states_json, realtime_48h_total, monetization_status,
+            income_minor_units, income_currency, audience_status
+          ) SELECT
+            ?, ?, NULL, ?, 'complete', ?, ?, ?, NULL, ?, ?, ?, '{}', ?, ?, ?, ?,
+            ?, ?, ?, ?
+          WHERE NOT EXISTS (
+            SELECT 1 FROM channel_stats_snapshots
+            WHERE project_id = ? AND provider = ? AND captured_at >= ?
+          )`,
+        )
+        .bind(
+          snapshotId,
+          projectId,
+          PROTEUS_PROVIDER,
+          snapshot.subscribers.value,
+          snapshot.realtime48h.total,
+          snapshot.publications.value,
+          snapshot.collectedAt,
+          snapshot.period.to,
+          JSON.stringify(provenance),
+          snapshot.status,
+          JSON.stringify(snapshot.period),
+          JSON.stringify(metricStates),
+          snapshot.realtime48h.total,
+          snapshot.monetization.status,
+          snapshot.monetization.income.valueMinor,
+          snapshot.monetization.income.currency,
+          snapshot.audience.status,
+          projectId,
+          PROTEUS_PROVIDER,
+          snapshot.collectedAt,
+        ),
+      database
+        .prepare(
+          `UPDATE projects SET status = ?, stats_provider = ?,
+            sync_status = ?, sync_message = ?, last_sync_finished_at = ?,
+            last_sync_success_at = CASE WHEN ? = 1 THEN ? ELSE last_sync_success_at END,
+            last_sync_error = ?, updated_at = ?
+           WHERE id = ?
+             AND EXISTS (
+               SELECT 1 FROM channel_stats_snapshots WHERE id = ?
+             )
+             AND NOT EXISTS (
+               SELECT 1 FROM channel_stats_snapshots
+               WHERE project_id = ? AND provider = ? AND captured_at > ?
+             )`,
+        )
+        .bind(
+          projectStatus,
+          PROTEUS_PROVIDER,
+          snapshot.status,
+          message,
+          now,
+          isSuccessful ? 1 : 0,
+          snapshot.collectedAt,
+          snapshot.status === "error" ? message : null,
+          now,
+          projectId,
+          snapshotId,
+          projectId,
+          PROTEUS_PROVIDER,
+          snapshot.collectedAt,
+        ),
+    ]);
+    snapshotInserted = Boolean(persistenceResults[1]?.meta.changes);
+  } catch (error) {
+    if (!isUniqueConstraintError(error)) throw error;
+    const racedReceipt = await findPrivateImportReceipt(
+      projectId,
+      "private_snapshot",
+      keyHash,
+    );
+    if (!racedReceipt) throw error;
+    assertIdempotentPayload(racedReceipt, payloadSha256);
+    return privateOperationResponse(await getChannelEnvelope(projectId), true);
+  }
+  if (!snapshotInserted) {
+    const concurrentLatest = await database
+      .prepare(
+        `SELECT captured_at FROM channel_stats_snapshots
+         WHERE project_id = ? AND provider = ?
+         ORDER BY captured_at DESC, id DESC LIMIT 1`,
+      )
+      .bind(projectId, PROTEUS_PROVIDER)
+      .first<{ captured_at: string }>();
+    const latestCollectedAt =
+      concurrentLatest?.captured_at ?? snapshot.collectedAt;
+    await database
+      .prepare(
+        `UPDATE channel_private_import_receipts
+         SET resource_id = ? WHERE id = ?`,
+      )
+      .bind(`ignored:not_newer:${latestCollectedAt}`, receiptId)
+      .run();
+    throw privateSnapshotNotNewer(snapshot.collectedAt, latestCollectedAt);
+  }
+  return privateOperationResponse(await getChannelEnvelope(projectId), false);
+}
+
 export async function listChannels(): Promise<ChannelEnvelope[]> {
   await ensureChannelStatsSchema();
   const rows = await getD1()
@@ -280,8 +841,7 @@ export async function getChannelStats(projectId: string) {
   const envelope = await getChannelEnvelope(projectId);
   const result = await getD1()
     .prepare(
-      `SELECT subscriber_count, views, publication_count,
-              engagement_rate_basis_points, captured_at, completeness, provider
+      `SELECT ${snapshotSelectSql()}
        FROM channel_stats_snapshots
        WHERE project_id = ?
        ORDER BY captured_at DESC, id DESC
@@ -292,7 +852,7 @@ export async function getChannelStats(projectId: string) {
   return {
     channel: envelope.channel,
     sync: envelope.sync,
-    latestSnapshot: result.results[0] ? snapshotFromRow(result.results[0]) : null,
+    latestSnapshot: mergeSnapshotRows(result.results),
     snapshots: result.results.map(snapshotFromRow),
   };
 }
@@ -306,7 +866,7 @@ export async function synchronizeChannel(
   const database = getD1();
   const project = await database
     .prepare(
-      `SELECT id, name, channel_url, proteus_profile_id
+      `SELECT id, name, channel_url, proteus_profile_id, status, sync_status
        FROM projects WHERE id = ? AND channel_url IS NOT NULL LIMIT 1`,
     )
     .bind(projectId)
@@ -315,6 +875,8 @@ export async function synchronizeChannel(
       name: string;
       channel_url: string;
       proteus_profile_id: string | null;
+      status: string;
+      sync_status: string;
     }>();
   if (!project) {
     throw new HistoryApiError("Канал не найден.", 404, "channel_not_found");
@@ -333,8 +895,12 @@ export async function synchronizeChannel(
       .bind(runId, projectId, PUBLIC_PROVIDER, trigger, startedAt),
     database
       .prepare(
-        `UPDATE projects SET status = 'syncing', sync_status = 'syncing',
-          sync_message = ?, last_sync_started_at = ?, last_sync_error = NULL,
+        `UPDATE projects SET
+          status = CASE WHEN proteus_profile_id IS NULL THEN 'syncing' ELSE status END,
+          sync_status = CASE WHEN proteus_profile_id IS NULL THEN 'syncing' ELSE sync_status END,
+          sync_message = CASE WHEN proteus_profile_id IS NULL THEN ? ELSE sync_message END,
+          last_sync_started_at = CASE WHEN proteus_profile_id IS NULL THEN ? ELSE last_sync_started_at END,
+          last_sync_error = CASE WHEN proteus_profile_id IS NULL THEN NULL ELSE last_sync_error END,
           updated_at = ? WHERE id = ?`,
       )
       .bind("Проверяем доступные данные Дзен.", startedAt, startedAt, projectId),
@@ -351,13 +917,32 @@ export async function synchronizeChannel(
   const finishedAt = new Date().toISOString();
   const nextSyncAt = new Date(Date.parse(finishedAt) + PUBLIC_SYNC_INTERVAL_MS).toISOString();
   const hasMetrics = Object.values(result.metrics).some((value) => value !== null);
+  const hasPrivateSnapshot = Boolean(
+    await database
+      .prepare(
+        `SELECT 1 AS present FROM channel_stats_snapshots
+         WHERE project_id = ? AND provider = ? LIMIT 1`,
+      )
+      .bind(projectId, PROTEUS_PROVIDER)
+      .first<{ present: number }>(),
+  );
   const finalStatus: ChannelStatus =
-    result.outcome === "error" ? "error" : "connection_required";
+    hasPrivateSnapshot
+      ? normalizeChannelStatus(project.status)
+      : result.outcome === "error"
+        ? "error"
+        : "connection_required";
   const syncStatus: ChannelSyncStatus =
-    result.outcome === "error" ? "error" : "connection_required";
+    hasPrivateSnapshot
+      ? normalizeSyncStatus(project.sync_status)
+      : result.outcome === "error"
+        ? "error"
+        : "connection_required";
   const privateMessage = privateResult.message;
   const message =
-    result.outcome === "error"
+    hasPrivateSnapshot
+      ? `${result.message} Последние кабинетные показатели сохранены отдельно.`
+      : result.outcome === "error"
       ? result.message
       : `${result.message} ${privateMessage}`;
   const preferredUrl = result.canonicalUrl ?? project.channel_url;
@@ -421,10 +1006,19 @@ export async function synchronizeChannel(
     database
       .prepare(
         `UPDATE projects SET name = ?, channel_url = ?, dzen_channel_id = ?,
-          avatar_url = COALESCE(?, avatar_url), status = ?, stats_provider = ?,
-          sync_status = ?, sync_message = ?, last_sync_finished_at = ?,
-          last_sync_success_at = CASE WHEN ? = 1 THEN ? ELSE last_sync_success_at END,
-          next_sync_at = ?, last_sync_error = ?, updated_at = ?
+          avatar_url = COALESCE(?, avatar_url),
+          status = CASE WHEN proteus_profile_id IS NULL THEN ? ELSE status END,
+          stats_provider = CASE WHEN proteus_profile_id IS NULL THEN ? ELSE ? END,
+          sync_status = CASE WHEN proteus_profile_id IS NULL THEN ? ELSE sync_status END,
+          sync_message = CASE WHEN proteus_profile_id IS NULL THEN ? ELSE sync_message END,
+          last_sync_finished_at = CASE WHEN proteus_profile_id IS NULL THEN ? ELSE last_sync_finished_at END,
+          last_sync_success_at = CASE
+            WHEN proteus_profile_id IS NULL AND ? = 1 THEN ?
+            ELSE last_sync_success_at
+          END,
+          next_sync_at = CASE WHEN proteus_profile_id IS NULL THEN ? ELSE next_sync_at END,
+          last_sync_error = CASE WHEN proteus_profile_id IS NULL THEN ? ELSE last_sync_error END,
+          updated_at = ?
          WHERE id = ?`,
       )
       .bind(
@@ -433,7 +1027,8 @@ export async function synchronizeChannel(
         preferredExternalId,
         result.avatarUrl,
         finalStatus,
-        project.proteus_profile_id ? PROTEUS_PROVIDER : PUBLIC_PROVIDER,
+        PUBLIC_PROVIDER,
+        PROTEUS_PROVIDER,
         syncStatus,
         message,
         finishedAt,
@@ -457,8 +1052,12 @@ export async function synchronizeChannel(
       await database.batch([
         database
           .prepare(
-            `UPDATE projects SET status = 'error', sync_status = 'error',
-              sync_message = ?, last_sync_finished_at = ?, last_sync_error = ?,
+            `UPDATE projects SET
+              status = CASE WHEN proteus_profile_id IS NULL THEN 'error' ELSE status END,
+              sync_status = CASE WHEN proteus_profile_id IS NULL THEN 'error' ELSE sync_status END,
+              sync_message = CASE WHEN proteus_profile_id IS NULL THEN ? ELSE sync_message END,
+              last_sync_finished_at = CASE WHEN proteus_profile_id IS NULL THEN ? ELSE last_sync_finished_at END,
+              last_sync_error = CASE WHEN proteus_profile_id IS NULL THEN ? ELSE last_sync_error END,
               updated_at = ? WHERE id = ?`,
           )
           .bind(
@@ -481,8 +1080,12 @@ export async function synchronizeChannel(
       await database.batch([
         database
           .prepare(
-            `UPDATE projects SET status = 'error', sync_status = 'error',
-              sync_message = ?, last_sync_finished_at = ?, last_sync_error = ?,
+            `UPDATE projects SET
+              status = CASE WHEN proteus_profile_id IS NULL THEN 'error' ELSE status END,
+              sync_status = CASE WHEN proteus_profile_id IS NULL THEN 'error' ELSE sync_status END,
+              sync_message = CASE WHEN proteus_profile_id IS NULL THEN ? ELSE sync_message END,
+              last_sync_finished_at = CASE WHEN proteus_profile_id IS NULL THEN ? ELSE last_sync_finished_at END,
+              last_sync_error = CASE WHEN proteus_profile_id IS NULL THEN ? ELSE last_sync_error END,
               updated_at = ? WHERE id = ?`,
           )
           .bind(failureMessage, finishedAt, failureMessage, finishedAt, projectId),
@@ -734,22 +1337,26 @@ function channelSelectSql() {
                  p.channel_url, p.avatar_url, p.stats_provider, p.sync_status,
                  p.sync_message, p.last_sync_started_at, p.last_sync_finished_at,
                  p.last_sync_success_at, p.next_sync_at, p.updated_at,
-                 p.proteus_profile_id
+                 p.proteus_profile_id, p.dzen_channel_id,
+                 p.profile_binding_updated_at
           FROM projects p`;
 }
 
 async function envelopeFromRow(row: ProjectChannelRow): Promise<ChannelEnvelope> {
-  const latest = await getD1()
+  const recent = await getD1()
     .prepare(
-      `SELECT subscriber_count, views, publication_count,
-              engagement_rate_basis_points, captured_at, completeness, provider
+      `SELECT ${snapshotSelectSql()}
        FROM channel_stats_snapshots
        WHERE project_id = ?
        ORDER BY captured_at DESC, id DESC
-       LIMIT 1`,
+       LIMIT 100`,
     )
     .bind(row.id)
-    .first<SnapshotRow>();
+    .all<SnapshotRow>();
+  const latest = mergeSnapshotRows(recent.results);
+  const hasPrivateSnapshot = recent.results.some(
+    (snapshot) => snapshot.provider === PROTEUS_PROVIDER,
+  );
   return {
     channel: {
       id: row.id,
@@ -762,25 +1369,29 @@ async function envelopeFromRow(row: ProjectChannelRow): Promise<ChannelEnvelope>
       updatedAt: row.updated_at,
       route: `/channels/${encodeURIComponent(row.id)}`,
       avatarUrl: row.avatar_url,
+      dzenChannelId:
+        row.dzen_channel_id ?? extractDzenExternalId(row.channel_url),
     },
     sync: {
       status: normalizeSyncStatus(row.sync_status),
       provider: row.stats_provider,
+      profileBound: Boolean(row.proteus_profile_id),
       privateConnectionAvailable:
         Boolean(row.proteus_profile_id) &&
-        row.stats_provider === PROTEUS_PROVIDER &&
-        row.sync_status === "ready",
+        hasPrivateSnapshot &&
+        row.sync_status !== "connection_required",
       message: row.sync_message,
       startedAt: row.last_sync_started_at,
       finishedAt: row.last_sync_finished_at,
       lastSuccessAt: row.last_sync_success_at,
       nextSyncAt: row.next_sync_at,
     },
-    latestSnapshot: latest ? snapshotFromRow(latest) : null,
+    latestSnapshot: latest,
   };
 }
 
 function snapshotFromRow(row: SnapshotRow): ChannelStatsSnapshot {
+  const metricStates = parseMetricStates(row.metric_states_json);
   return {
     subscribers: nullableInteger(row.subscriber_count),
     views: nullableInteger(row.views),
@@ -789,10 +1400,204 @@ function snapshotFromRow(row: SnapshotRow): ChannelStatsSnapshot {
       row.engagement_rate_basis_points === null
         ? null
         : Number(row.engagement_rate_basis_points) / 100,
+    realtime48hTotal: nullableInteger(row.realtime_48h_total),
+    monetization: {
+      status: normalizeMonetizationStatus(row.monetization_status),
+      incomeMinorUnits: nullableInteger(row.income_minor_units),
+      currency: normalizeCurrency(row.income_currency),
+    },
+    audienceStatus: normalizeAudienceStatus(row.audience_status),
+    dataStatus: normalizeDataStatus(row.data_status),
+    period: parseJsonRecord(row.period_json),
+    metricStates,
+    provenance: parseJsonRecord(row.provenance_json),
+    fieldFreshness: {},
+    lastKnown: {},
+    cabinetCollectedAt:
+      row.provider === PROTEUS_PROVIDER ? row.captured_at : null,
+    collectedAt: row.captured_at,
     capturedAt: row.captured_at,
     completeness: row.completeness === "complete" ? "complete" : "partial",
     provider: row.provider,
   };
+}
+
+function snapshotSelectSql() {
+  return `subscriber_count, views, publication_count,
+          engagement_rate_basis_points, captured_at, completeness, provider,
+          data_status, period_json, metric_states_json, realtime_48h_total,
+          monetization_status, income_minor_units, income_currency,
+          audience_status, provenance_json`;
+}
+
+function mergeSnapshotRows(rows: SnapshotRow[]): ChannelStatsSnapshot | null {
+  if (rows.length === 0) return null;
+  const sortedRows = [...rows].sort(
+    (left, right) =>
+      Date.parse(right.captured_at) - Date.parse(left.captured_at),
+  );
+  const snapshots = sortedRows.map(snapshotFromRow);
+  const newest = snapshots[0];
+  const privateSnapshots = snapshots.filter(
+    (snapshot) => snapshot.provider === PROTEUS_PROVIDER,
+  );
+  const newestPrivate = privateSnapshots[0] ?? null;
+  const merged: ChannelStatsSnapshot = {
+    ...newest,
+    subscribers: null,
+    views: null,
+    publications: null,
+    engagementRate: null,
+    realtime48hTotal: null,
+    metricStates: {},
+    provenance: { merged: true, fields: {} },
+    fieldFreshness: {},
+    lastKnown: {},
+    cabinetCollectedAt: newestPrivate?.collectedAt ?? null,
+    dataStatus: newestPrivate?.dataStatus ?? newest.dataStatus,
+    period: newestPrivate?.period ?? newest.period,
+    completeness: newestPrivate?.completeness ?? newest.completeness,
+  };
+  const providers = new Set<string>();
+  const numericFields: Array<{
+    field:
+      | "subscribers"
+      | "views"
+      | "publications"
+      | "engagementRate"
+      | "realtime48hTotal";
+    stateKey: string;
+    privateOnly: boolean;
+  }> = [
+    { field: "subscribers", stateKey: "subscribers", privateOnly: false },
+    { field: "views", stateKey: "views", privateOnly: true },
+    { field: "publications", stateKey: "publications", privateOnly: true },
+    { field: "engagementRate", stateKey: "engagementRate", privateOnly: true },
+    {
+      field: "realtime48hTotal",
+      stateKey: "realtime48h",
+      privateOnly: true,
+    },
+  ];
+  for (const descriptor of numericFields) {
+    const candidates = descriptor.privateOnly ? privateSnapshots : snapshots;
+    const sourceIndex = candidates.findIndex(
+      (snapshot) =>
+        snapshot.metricStates[descriptor.stateKey] !== undefined ||
+        snapshot[descriptor.field] !== null,
+    );
+    if (sourceIndex < 0) continue;
+    const source = candidates[sourceIndex];
+    const state =
+      source.metricStates[descriptor.stateKey] ??
+      (source[descriptor.field] !== null ? "value" : "no_data");
+    merged.metricStates[descriptor.stateKey] = state;
+    merged.fieldFreshness[descriptor.field] = {
+      state,
+      provider: source.provider,
+      collectedAt: source.collectedAt,
+      authoritative:
+        descriptor.privateOnly
+          ? source.provider === PROTEUS_PROVIDER
+          : true,
+    };
+    providers.add(source.provider);
+    if (state === "value" && source[descriptor.field] !== null) {
+      merged[descriptor.field] = source[descriptor.field] as never;
+      continue;
+    }
+    merged[descriptor.field] = null as never;
+    const lastKnown = candidates
+      .slice(sourceIndex + 1)
+      .find(
+        (snapshot) =>
+          (snapshot.metricStates[descriptor.stateKey] ?? "value") === "value" &&
+          snapshot[descriptor.field] !== null,
+      );
+    if (lastKnown) {
+      merged.lastKnown[descriptor.field] = {
+        value: lastKnown[descriptor.field] as number,
+        provider: lastKnown.provider,
+        collectedAt: lastKnown.collectedAt,
+      };
+    }
+  }
+
+  const monetizationIndex = sortedRows.findIndex(
+    (row) =>
+      row.provider === PROTEUS_PROVIDER &&
+      row.monetization_status !== null,
+  );
+  if (monetizationIndex >= 0) {
+    const monetizationSnapshot = snapshotFromRow(sortedRows[monetizationIndex]);
+    merged.monetization = monetizationSnapshot.monetization;
+    merged.metricStates.income =
+      monetizationSnapshot.metricStates.income ?? "no_data";
+    merged.fieldFreshness.monetization = {
+      state: merged.monetization.status,
+      provider: monetizationSnapshot.provider,
+      collectedAt: monetizationSnapshot.collectedAt,
+      authoritative: true,
+    };
+    merged.fieldFreshness.income = {
+      state: merged.metricStates.income,
+      provider: monetizationSnapshot.provider,
+      collectedAt: monetizationSnapshot.collectedAt,
+      authoritative: true,
+    };
+    if (
+      merged.monetization.status !== "connected" ||
+      merged.metricStates.income !== "value"
+    ) {
+      merged.monetization = {
+        ...merged.monetization,
+        incomeMinorUnits: null,
+      };
+      const lastKnownIncome = privateSnapshots
+        .filter(
+          (snapshot) =>
+            Date.parse(snapshot.collectedAt) <
+            Date.parse(monetizationSnapshot.collectedAt),
+        )
+        .find(
+          (snapshot) =>
+            snapshot.metricStates.income === "value" &&
+            snapshot.monetization.incomeMinorUnits !== null,
+        );
+      if (lastKnownIncome?.monetization.incomeMinorUnits !== null &&
+          lastKnownIncome?.monetization.incomeMinorUnits !== undefined) {
+        merged.lastKnown.income = {
+          value: lastKnownIncome.monetization.incomeMinorUnits,
+          provider: lastKnownIncome.provider,
+          collectedAt: lastKnownIncome.collectedAt,
+        };
+      }
+    }
+    providers.add(monetizationSnapshot.provider);
+  }
+  const audienceIndex = sortedRows.findIndex(
+    (row) =>
+      row.provider === PROTEUS_PROVIDER &&
+      row.audience_status !== null,
+  );
+  if (audienceIndex >= 0) {
+    const audienceSnapshot = snapshotFromRow(sortedRows[audienceIndex]);
+    merged.audienceStatus = audienceSnapshot.audienceStatus;
+    providers.add(audienceSnapshot.provider);
+    merged.fieldFreshness.audience = {
+      state: audienceSnapshot.audienceStatus ?? "no_data",
+      provider: audienceSnapshot.provider,
+      collectedAt: audienceSnapshot.collectedAt,
+      authoritative: true,
+    };
+  }
+  merged.provider =
+    providers.size > 1 ? "merged" : providers.values().next().value ?? newest.provider;
+  merged.provenance = {
+    merged: providers.size > 1,
+    fields: merged.fieldFreshness,
+  };
+  return merged;
 }
 
 function normalizeDzenChannelUrl(input: unknown) {
@@ -1092,6 +1897,495 @@ function cleanDzenTitle(value: string | null) {
   return cleaned ? cleaned.slice(0, 160) : null;
 }
 
+function normalizePrivateSnapshot(input: unknown): NormalizedPrivateSnapshot {
+  const value = asRecord(input, "snapshot");
+  assertOnlyKeys(value, [
+    "collectedAt",
+    "status",
+    "period",
+    "subscribers",
+    "publications",
+    "realtime48h",
+    "monetization",
+    "audience",
+    "provenance",
+  ]);
+  const status = normalizeRequiredEnum(
+    value.status,
+    "snapshot.status",
+    ["ready", "stale", "temporarily_unavailable", "connection_required", "error"] as const,
+  );
+  const periodValue = asRecord(value.period, "snapshot.period");
+  assertOnlyKeys(periodValue, ["kind", "hours", "from", "to"]);
+  if (periodValue.kind !== "realtime" || periodValue.hours !== 48) {
+    throw invalidPrivatePayload(
+      "snapshot.period",
+      "The private statistics period must be realtime/48 hours.",
+    );
+  }
+  const realtimeValue = asRecord(value.realtime48h, "snapshot.realtime48h");
+  assertOnlyKeys(realtimeValue, ["state", "total", "hours"]);
+  if (realtimeValue.hours !== 48) {
+    throw invalidPrivatePayload(
+      "snapshot.realtime48h.hours",
+      "realtime48h.hours must equal 48.",
+    );
+  }
+  const realtimeState = normalizeMetricState(
+    realtimeValue.state,
+    "snapshot.realtime48h.state",
+  );
+  const realtimeTotal = normalizeMetricNumber(
+    realtimeState,
+    realtimeValue.total,
+    "snapshot.realtime48h.total",
+  );
+  const monetizationValue = asRecord(
+    value.monetization,
+    "snapshot.monetization",
+  );
+  assertOnlyKeys(monetizationValue, ["status", "income"]);
+  const monetizationStatus = normalizeRequiredEnum(
+    monetizationValue.status,
+    "snapshot.monetization.status",
+    ["connected", "not_connected", "no_data"] as const,
+  );
+  const incomeValue = asRecord(
+    monetizationValue.income,
+    "snapshot.monetization.income",
+  );
+  assertOnlyKeys(incomeValue, ["state", "valueMinor", "currency"]);
+  const incomeState = normalizeMetricState(
+    incomeValue.state,
+    "snapshot.monetization.income.state",
+  );
+  const incomeMinor = normalizeMetricNumber(
+    incomeState,
+    incomeValue.valueMinor,
+    "snapshot.monetization.income.valueMinor",
+  );
+  if (monetizationStatus !== "connected" && incomeMinor !== null) {
+    throw invalidPrivatePayload(
+      "snapshot.monetization.income",
+      "Income must be unavailable while monetization is not connected.",
+    );
+  }
+  const currency =
+    typeof incomeValue.currency === "string" &&
+    /^[A-Z]{3}$/u.test(incomeValue.currency)
+      ? incomeValue.currency
+      : null;
+  if (!currency) {
+    throw invalidPrivatePayload(
+      "snapshot.monetization.income.currency",
+      "Income currency must be a three-letter uppercase code.",
+    );
+  }
+  const audienceValue = asRecord(value.audience, "snapshot.audience");
+  assertOnlyKeys(audienceValue, ["status"]);
+  const provenanceValue = asRecord(value.provenance, "snapshot.provenance");
+  assertOnlyKeys(provenanceValue, ["source", "collectorVersion", "page"]);
+  if (provenanceValue.source !== "dzen_studio_visible_ui") {
+    throw invalidPrivatePayload(
+      "snapshot.provenance.source",
+      "Only visible Dzen Studio UI observations are accepted.",
+    );
+  }
+  const collectorVersion = normalizeOptionalBoundedText(
+    provenanceValue.collectorVersion,
+    "snapshot.provenance.collectorVersion",
+    80,
+  );
+  return {
+    collectedAt: normalizeIsoDate(value.collectedAt, "snapshot.collectedAt"),
+    status,
+    period: {
+      kind: "realtime",
+      hours: 48,
+      from: normalizeOptionalIsoDate(periodValue.from, "snapshot.period.from"),
+      to: normalizeOptionalIsoDate(periodValue.to, "snapshot.period.to"),
+    },
+    subscribers: normalizePrivateMetric(
+      value.subscribers,
+      "snapshot.subscribers",
+    ),
+    publications: normalizePrivateMetric(
+      value.publications,
+      "snapshot.publications",
+    ),
+    realtime48h: {
+      state: realtimeState,
+      total: realtimeTotal,
+      hours: 48,
+    },
+    monetization: {
+      status: monetizationStatus,
+      income: {
+        state: incomeState,
+        valueMinor: incomeMinor,
+        currency,
+      },
+    },
+    audience: {
+      status: normalizeRequiredEnum(
+        audienceValue.status,
+        "snapshot.audience.status",
+        ["ready", "no_data", "temporarily_unavailable"] as const,
+      ),
+    },
+    provenance: {
+      source: "dzen_studio_visible_ui",
+      collectorVersion,
+      page: normalizeRequiredEnum(
+        provenanceValue.page ?? "combined",
+        "snapshot.provenance.page",
+        ["overview", "statistics", "monetization", "audience", "combined"] as const,
+      ),
+    },
+  };
+}
+
+function normalizePrivateMetric(input: unknown, field: string): PrivateMetricInput {
+  const value = asRecord(input, field);
+  assertOnlyKeys(value, ["state", "value"]);
+  const state = normalizeMetricState(value.state, `${field}.state`);
+  return {
+    state,
+    value: normalizeMetricNumber(state, value.value, `${field}.value`),
+  };
+}
+
+function normalizeMetricState(input: unknown, field: string): MetricState {
+  return normalizeRequiredEnum(
+    input,
+    field,
+    ["value", "no_data", "temporarily_unavailable"] as const,
+  );
+}
+
+function normalizeMetricNumber(
+  state: MetricState,
+  input: unknown,
+  field: string,
+) {
+  if (state !== "value") {
+    if (input !== null) {
+      throw invalidPrivatePayload(field, `${field} must be null for state ${state}.`);
+    }
+    return null;
+  }
+  if (
+    typeof input !== "number" ||
+    !Number.isSafeInteger(input) ||
+    input < 0 ||
+    input > 9_000_000_000_000
+  ) {
+    throw invalidPrivatePayload(
+      field,
+      `${field} must be a non-negative safe integer.`,
+    );
+  }
+  return input;
+}
+
+function asRecord(input: unknown, field: string): Record<string, unknown> {
+  if (!input || typeof input !== "object" || Array.isArray(input)) {
+    throw invalidPrivatePayload(field, `${field} must be an object.`);
+  }
+  return input as Record<string, unknown>;
+}
+
+function assertOnlyKeys(
+  input: Record<string, unknown>,
+  allowedKeys: readonly string[],
+) {
+  const unexpected = Object.keys(input).find((key) => !allowedKeys.includes(key));
+  if (unexpected) {
+    throw invalidPrivatePayload(
+      unexpected,
+      `Unexpected private statistics field: ${unexpected}.`,
+    );
+  }
+}
+
+function normalizeRequiredEnum<const T extends readonly string[]>(
+  input: unknown,
+  field: string,
+  values: T,
+): T[number] {
+  if (typeof input !== "string" || !values.includes(input)) {
+    throw invalidPrivatePayload(
+      field,
+      `${field} must be one of: ${values.join(", ")}.`,
+    );
+  }
+  return input as T[number];
+}
+
+function normalizeBoundedIdentifier(input: unknown, field: string, max: number) {
+  if (
+    typeof input !== "string" ||
+    input.length < 1 ||
+    input.length > max ||
+    !/^[\p{Letter}\p{Number}._:/-]+$/u.test(input)
+  ) {
+    throw invalidPrivatePayload(field, `${field} is invalid.`);
+  }
+  return input;
+}
+
+function normalizeOptionalBoundedText(
+  input: unknown,
+  field: string,
+  max: number,
+) {
+  if (input === undefined || input === null || input === "") return null;
+  if (typeof input !== "string" || input.length > max || /[\u0000-\u001f]/u.test(input)) {
+    throw invalidPrivatePayload(field, `${field} is invalid.`);
+  }
+  return input;
+}
+
+function normalizeIsoDate(input: unknown, field: string) {
+  if (typeof input !== "string" || input.length > 40) {
+    throw invalidPrivatePayload(field, `${field} must be an ISO timestamp.`);
+  }
+  const time = Date.parse(input);
+  if (!Number.isFinite(time) || time > Date.now() + 5 * 60 * 1_000) {
+    throw invalidPrivatePayload(field, `${field} must be a valid, non-future timestamp.`);
+  }
+  return new Date(time).toISOString();
+}
+
+function normalizeOptionalIsoDate(input: unknown, field: string) {
+  if (input === undefined || input === null || input === "") return null;
+  return normalizeIsoDate(input, field);
+}
+
+function invalidPrivatePayload(field: string, message: string) {
+  return new HistoryApiError(message, 400, "invalid_private_stats_payload", {
+    field,
+  });
+}
+
+function assertDzenBinding(expected: string | null, actual: string) {
+  if (!expected || expected !== actual) {
+    throw new HistoryApiError(
+      "The Dzen channel identifier does not match the managed channel.",
+      409,
+      "dzen_channel_binding_mismatch",
+    );
+  }
+}
+
+async function findPrivateImportReceipt(
+  projectId: string,
+  operation: "profile_binding" | "private_snapshot",
+  keyHash: string,
+) {
+  return getD1()
+    .prepare(
+      `SELECT payload_sha256, resource_id
+       FROM channel_private_import_receipts
+       WHERE project_id = ? AND operation = ? AND idempotency_key_hash = ?
+       LIMIT 1`,
+    )
+    .bind(projectId, operation, keyHash)
+    .first<PrivateImportReceiptRow>();
+}
+
+async function storeIgnoredPrivateReceipt(input: {
+  receiptId: string;
+  projectId: string;
+  keyHash: string;
+  payloadSha256: string;
+  latestCollectedAt: string;
+  createdAt: string;
+}) {
+  try {
+    await getD1()
+      .prepare(
+        `INSERT INTO channel_private_import_receipts (
+          id, project_id, operation, idempotency_key_hash, payload_sha256,
+          resource_id, created_at
+        ) VALUES (?, ?, 'private_snapshot', ?, ?, ?, ?)`,
+      )
+      .bind(
+        input.receiptId,
+        input.projectId,
+        input.keyHash,
+        input.payloadSha256,
+        `ignored:not_newer:${input.latestCollectedAt}`,
+        input.createdAt,
+      )
+      .run();
+  } catch (error) {
+    if (!isUniqueConstraintError(error)) throw error;
+    const existing = await findPrivateImportReceipt(
+      input.projectId,
+      "private_snapshot",
+      input.keyHash,
+    );
+    if (!existing) throw error;
+    assertIdempotentPayload(existing, input.payloadSha256);
+  }
+}
+
+function privateSnapshotNotNewer(
+  incomingCollectedAt: string,
+  latestCollectedAt: string,
+) {
+  return new HistoryApiError(
+    "Private snapshot was ignored because collectedAt is not newer.",
+    409,
+    "private_snapshot_not_newer",
+    { incomingCollectedAt, latestCollectedAt, ignored: true },
+  );
+}
+
+function assertIdempotentPayload(
+  receipt: PrivateImportReceiptRow,
+  payloadSha256: string,
+) {
+  if (receipt.payload_sha256 !== payloadSha256) {
+    throw new HistoryApiError(
+      "Idempotency-Key was already used with a different payload.",
+      409,
+      "idempotency_key_reused",
+    );
+  }
+}
+
+async function privateReceiptId(
+  projectId: string,
+  operation: string,
+  keyHash: string,
+) {
+  return `private-receipt-${await sha256Hex(`${projectId}:${operation}:${keyHash}`)}`;
+}
+
+function privateOperationResponse(envelope: ChannelEnvelope, idempotent: boolean) {
+  return {
+    ...envelope,
+    ok: true,
+    idempotent,
+    profileBinding: {
+      bound: envelope.sync.profileBound,
+      dzenChannelId: envelope.channel.dzenChannelId,
+    },
+  };
+}
+
+function privateSnapshotStatusMessage(status: ChannelDataStatus) {
+  const messages: Record<ChannelDataStatus, string> = {
+    ready: "Статистика кабинета Дзен обновлена.",
+    stale: "Сохранён снимок кабинета Дзен с пометкой «устарел».",
+    temporarily_unavailable:
+      "Кабинет временно недоступен; последние известные показатели сохранены.",
+    connection_required:
+      "Авторизация профиля Дзен требуется снова; последние известные показатели сохранены.",
+    error: "Импорт статистики кабинета завершился ошибкой.",
+  };
+  return messages[status];
+}
+
+async function constantTimeTextEqual(expected: string, actual: string) {
+  const [left, right] = await Promise.all([
+    crypto.subtle.digest("SHA-256", new TextEncoder().encode(expected)),
+    crypto.subtle.digest("SHA-256", new TextEncoder().encode(actual)),
+  ]);
+  const leftBytes = new Uint8Array(left);
+  const rightBytes = new Uint8Array(right);
+  let difference = leftBytes.length ^ rightBytes.length;
+  for (let index = 0; index < leftBytes.length; index += 1) {
+    difference |= leftBytes[index] ^ rightBytes[index % rightBytes.length];
+  }
+  return difference === 0;
+}
+
+async function sha256Hex(value: string) {
+  const digest = await crypto.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode(value),
+  );
+  return Array.from(new Uint8Array(digest), (byte) =>
+    byte.toString(16).padStart(2, "0"),
+  ).join("");
+}
+
+function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) {
+    return `[${value.map(canonicalJson).join(",")}]`;
+  }
+  if (value && typeof value === "object") {
+    const record = value as Record<string, unknown>;
+    return `{${Object.keys(record)
+      .sort()
+      .map((key) => `${JSON.stringify(key)}:${canonicalJson(record[key])}`)
+      .join(",")}}`;
+  }
+  return JSON.stringify(value) ?? "null";
+}
+
+function parseJsonRecord(value: string): Record<string, unknown> {
+  try {
+    const parsed = JSON.parse(value) as unknown;
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+function parseMetricStates(value: string): Record<string, MetricState> {
+  const parsed = parseJsonRecord(value);
+  const result: Record<string, MetricState> = {};
+  for (const [key, state] of Object.entries(parsed)) {
+    if (
+      state === "value" ||
+      state === "no_data" ||
+      state === "temporarily_unavailable"
+    ) {
+      result[key] = state;
+    }
+  }
+  return result;
+}
+
+function normalizeDataStatus(value: string): ChannelDataStatus {
+  if (
+    value === "ready" ||
+    value === "stale" ||
+    value === "temporarily_unavailable" ||
+    value === "connection_required" ||
+    value === "error"
+  ) {
+    return value;
+  }
+  return "error";
+}
+
+function normalizeMonetizationStatus(
+  value: string | null,
+): "connected" | "not_connected" | "no_data" {
+  return value === "connected" || value === "not_connected" ? value : "no_data";
+}
+
+function normalizeAudienceStatus(
+  value: string | null,
+): "ready" | "no_data" | "temporarily_unavailable" | null {
+  return value === "ready" ||
+    value === "no_data" ||
+    value === "temporarily_unavailable"
+    ? value
+    : null;
+}
+
+function normalizeCurrency(value: string | null) {
+  return value && /^[A-Z]{3}$/u.test(value) ? value : null;
+}
+
 function adapterConnectionRequired(
   capturedAt: string,
   message: string,
@@ -1144,6 +2438,8 @@ function normalizeChannelStatus(value: string): ChannelStatus {
   if (
     value === "checking" ||
     value === "connected" ||
+    value === "stale" ||
+    value === "temporarily_unavailable" ||
     value === "connection_required" ||
     value === "syncing" ||
     value === "error"
@@ -1158,6 +2454,8 @@ function normalizeSyncStatus(value: string): ChannelSyncStatus {
     value === "checking" ||
     value === "syncing" ||
     value === "ready" ||
+    value === "stale" ||
+    value === "temporarily_unavailable" ||
     value === "connection_required" ||
     value === "error"
   ) {

@@ -11,6 +11,8 @@ const serverRoot = fileURLToPath(new URL("../dist/server/", import.meta.url));
 let worker;
 let blockedOffsiteRedirectFetches = 0;
 let blockedPassportRedirectFetches = 0;
+let racePublicFetchGate = null;
+let racePublicFetchEntered = null;
 
 async function outboundFixture(request) {
   const url = new URL(request.url);
@@ -116,7 +118,10 @@ test.before(async () => {
     compatibilityDate: "2026-05-22",
     compatibilityFlags: ["nodejs_compat"],
     d1Databases: ["DB"],
-    bindings: { DEEPSEEK_API_KEY: "unit-test-deepseek-key" },
+    bindings: {
+      DEEPSEEK_API_KEY: "unit-test-deepseek-key",
+      KANAL_AI_STATS_IMPORT_SECRET: "unit-test-private-stats-secret",
+    },
     modulesRoot: serverRoot,
     modules: paths.map((path) => ({ type: "ESModule", path })),
     // A deterministic login page lets the refresh test prove that an
@@ -165,15 +170,29 @@ test.before(async () => {
           { headers: { "content-type": "text/html; charset=utf-8" } },
         );
       }
-      if (url.pathname === "/test-public-channel") {
+      if (
+        url.pathname === "/test-public-channel" ||
+        url.pathname === "/test-public-private-channel" ||
+        url.pathname === "/race-public-channel"
+      ) {
+        if (url.pathname === "/race-public-channel" && racePublicFetchGate) {
+          racePublicFetchEntered?.();
+          await racePublicFetchGate;
+        }
         return new Response(
           `<!doctype html>
            <html><head>
              <title>Verified history channel | Дзен</title>
-             <link href="https://dzen.ru/test-public-channel" rel="canonical">
+             <link href="https://dzen.ru${url.pathname}" rel="canonical">
              <meta content="https://cdn.example.test/channel.png" property="og:image">
            </head><body>
-             <script type="application/json">{"subscribersCount":3287}</script>
+             <script type="application/json">{"subscribersCount":${
+               url.pathname === "/test-public-private-channel"
+                 ? 0
+                 : url.pathname === "/race-public-channel"
+                   ? 11
+                   : 3287
+             }}</script>
            </body></html>`,
           { headers: { "content-type": "text/html; charset=utf-8", etag: '"public-v1"' } },
         );
@@ -417,6 +436,344 @@ test("private Dzen statistics fail closed when authorization is unavailable", as
   assert.equal(stats.response.status, 200);
   assert.deepEqual(stats.body.snapshots, []);
   assert.equal(stats.body.latestSnapshot, null);
+});
+
+test("private Dzen snapshots require binding, remain idempotent, and preserve zero versus no-data", async () => {
+  const imported = await json("/api/channels", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      url: "https://dzen.ru/test-public-private-channel",
+      name: "Private snapshot fixture",
+    }),
+  });
+  assert.equal(imported.response.status, 201);
+  const channelId = imported.body.channel.id;
+  const dzenChannelId = imported.body.channel.dzenChannelId;
+  assert.equal(imported.body.latestSnapshot.subscribers, 0);
+
+  const bindingBody = {
+    profileId: "proteus-profile-fixture",
+    dzenChannelId,
+    kanalChannelId: channelId,
+  };
+  const unauthorized = await json(
+    `/api/channels/${channelId}/profile-binding`,
+    {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "idempotency-key": "binding-unauthorized-1",
+      },
+      body: JSON.stringify(bindingBody),
+    },
+  );
+  assert.equal(unauthorized.response.status, 401);
+  assert.equal(unauthorized.body.error.code, "private_stats_unauthorized");
+
+  const privateHeaders = (idempotencyKey) => ({
+    "content-type": "application/json",
+    "x-kanal-stats-secret": "unit-test-private-stats-secret",
+    "idempotency-key": idempotencyKey,
+  });
+  const bound = await json(`/api/channels/${channelId}/profile-binding`, {
+    method: "POST",
+    headers: privateHeaders("binding-fixture-1"),
+    body: JSON.stringify(bindingBody),
+  });
+  assert.equal(bound.response.status, 200);
+  assert.equal(bound.body.idempotent, false);
+  assert.equal(bound.body.profileBinding.bound, true);
+  assert.equal(bound.body.sync.profileBound, true);
+  assert.equal(bound.body.sync.privateConnectionAvailable, false);
+  assert.doesNotMatch(
+    JSON.stringify(bound.body),
+    /unit-test-private-stats-secret|proteus-profile-fixture/u,
+  );
+
+  const collectedAt = new Date(Date.now() - 60_000).toISOString();
+  const from = new Date(Date.parse(collectedAt) - 48 * 60 * 60 * 1_000).toISOString();
+  const privateBody = {
+    ...bindingBody,
+    snapshot: {
+      collectedAt,
+      status: "ready",
+      period: { kind: "realtime", hours: 48, from, to: collectedAt },
+      subscribers: { state: "value", value: 0 },
+      publications: { state: "value", value: 0 },
+      realtime48h: { state: "value", total: 0, hours: 48 },
+      monetization: {
+        status: "not_connected",
+        income: { state: "no_data", valueMinor: null, currency: "RUB" },
+      },
+      audience: { status: "no_data" },
+      provenance: {
+        source: "dzen_studio_visible_ui",
+        collectorVersion: "integration-fixture",
+        page: "combined",
+      },
+    },
+  };
+  const snapshotUrl =
+    `/api/channels/${channelId}/private-stats/import`;
+  const accepted = await json(snapshotUrl, {
+    method: "POST",
+    headers: privateHeaders("private-snapshot-fixture-1"),
+    body: JSON.stringify(privateBody),
+  });
+  assert.equal(accepted.response.status, 200);
+  assert.equal(accepted.body.idempotent, false);
+  assert.equal(accepted.body.sync.status, "ready");
+  assert.equal(accepted.body.sync.privateConnectionAvailable, true);
+  assert.equal(accepted.body.latestSnapshot.subscribers, 0);
+  assert.equal(accepted.body.latestSnapshot.publications, 0);
+  assert.equal(accepted.body.latestSnapshot.realtime48hTotal, 0);
+  assert.equal(accepted.body.latestSnapshot.monetization.status, "not_connected");
+  assert.equal(accepted.body.latestSnapshot.monetization.incomeMinorUnits, null);
+  assert.equal(accepted.body.latestSnapshot.audienceStatus, "no_data");
+  assert.equal(accepted.body.latestSnapshot.metricStates.income, "no_data");
+
+  const replay = await json(snapshotUrl, {
+    method: "POST",
+    headers: privateHeaders("private-snapshot-fixture-1"),
+    body: JSON.stringify(privateBody),
+  });
+  assert.equal(replay.response.status, 200);
+  assert.equal(replay.body.idempotent, true);
+
+  const conflictingReplay = await json(snapshotUrl, {
+    method: "POST",
+    headers: privateHeaders("private-snapshot-fixture-1"),
+    body: JSON.stringify({
+      ...privateBody,
+      snapshot: {
+        ...privateBody.snapshot,
+        subscribers: { state: "value", value: 1 },
+      },
+    }),
+  });
+  assert.equal(conflictingReplay.response.status, 409);
+  assert.equal(conflictingReplay.body.error.code, "idempotency_key_reused");
+
+  const rejectedRawBrowserData = await json(snapshotUrl, {
+    method: "POST",
+    headers: privateHeaders("private-snapshot-fixture-raw-data"),
+    body: JSON.stringify({ ...privateBody, cookies: "must-not-be-accepted" }),
+  });
+  assert.equal(rejectedRawBrowserData.response.status, 400);
+  assert.equal(
+    rejectedRawBrowserData.body.error.code,
+    "invalid_private_stats_payload",
+  );
+
+  const publicSync = await json(`/api/channels/${channelId}/sync`, {
+    method: "POST",
+  });
+  assert.equal(publicSync.response.status, 200);
+  assert.equal(publicSync.body.sync.status, "ready");
+  assert.equal(publicSync.body.latestSnapshot.publications, 0);
+  assert.equal(publicSync.body.latestSnapshot.realtime48hTotal, 0);
+  assert.equal(publicSync.body.latestSnapshot.monetization.status, "not_connected");
+  assert.equal(publicSync.body.latestSnapshot.cabinetCollectedAt, collectedAt);
+  assert.equal(
+    publicSync.body.latestSnapshot.fieldFreshness.publications.provider,
+    "proteus_session",
+  );
+  assert.equal(
+    publicSync.body.latestSnapshot.fieldFreshness.publications.collectedAt,
+    collectedAt,
+  );
+  assert.equal(
+    publicSync.body.latestSnapshot.fieldFreshness.subscribers.provider,
+    "public_dzen",
+  );
+
+  const unavailableAt = new Date().toISOString();
+  const unavailable = await json(snapshotUrl, {
+    method: "POST",
+    headers: privateHeaders("private-snapshot-unavailable-1"),
+    body: JSON.stringify({
+      ...privateBody,
+      snapshot: {
+        ...privateBody.snapshot,
+        collectedAt: unavailableAt,
+        status: "temporarily_unavailable",
+        period: {
+          kind: "realtime",
+          hours: 48,
+          from: new Date(
+            Date.parse(unavailableAt) - 48 * 60 * 60 * 1_000,
+          ).toISOString(),
+          to: unavailableAt,
+        },
+        subscribers: { state: "no_data", value: null },
+        publications: { state: "temporarily_unavailable", value: null },
+        realtime48h: {
+          state: "temporarily_unavailable",
+          total: null,
+          hours: 48,
+        },
+        monetization: {
+          status: "no_data",
+          income: { state: "no_data", valueMinor: null, currency: "RUB" },
+        },
+        audience: { status: "temporarily_unavailable" },
+      },
+    }),
+  });
+  assert.equal(unavailable.response.status, 200);
+  assert.equal(unavailable.body.sync.status, "temporarily_unavailable");
+  assert.equal(unavailable.body.latestSnapshot.subscribers, null);
+  assert.equal(unavailable.body.latestSnapshot.publications, null);
+  assert.equal(unavailable.body.latestSnapshot.realtime48hTotal, null);
+  assert.equal(
+    unavailable.body.latestSnapshot.metricStates.publications,
+    "temporarily_unavailable",
+  );
+  assert.equal(unavailable.body.latestSnapshot.lastKnown.subscribers.value, 0);
+  assert.equal(unavailable.body.latestSnapshot.lastKnown.publications.value, 0);
+  assert.equal(
+    unavailable.body.latestSnapshot.fieldFreshness.publications.collectedAt,
+    unavailableAt,
+  );
+  assert.equal(unavailable.body.latestSnapshot.cabinetCollectedAt, unavailableAt);
+
+  const older = await json(snapshotUrl, {
+    method: "POST",
+    headers: privateHeaders("private-snapshot-older-1"),
+    body: JSON.stringify(privateBody),
+  });
+  assert.equal(older.response.status, 409);
+  assert.equal(older.body.error.code, "private_snapshot_not_newer");
+  assert.equal(older.body.error.details.ignored, true);
+  const olderReplay = await json(snapshotUrl, {
+    method: "POST",
+    headers: privateHeaders("private-snapshot-older-1"),
+    body: JSON.stringify(privateBody),
+  });
+  assert.equal(olderReplay.response.status, 409);
+  assert.equal(olderReplay.body.error.code, "private_snapshot_not_newer");
+  const equalTimestamp = await json(snapshotUrl, {
+    method: "POST",
+    headers: privateHeaders("private-snapshot-equal-1"),
+    body: JSON.stringify({
+      ...privateBody,
+      snapshot: {
+        ...privateBody.snapshot,
+        collectedAt: unavailableAt,
+      },
+    }),
+  });
+  assert.equal(equalTimestamp.response.status, 409);
+  assert.equal(equalTimestamp.body.error.code, "private_snapshot_not_newer");
+
+  const stats = await json(`/api/channels/${channelId}/stats`);
+  assert.equal(stats.body.snapshots.length, 4);
+  assert.equal(stats.body.latestSnapshot.provider, "proteus_session");
+  assert.equal(stats.body.latestSnapshot.publications, null);
+  assert.equal(
+    stats.body.latestSnapshot.audienceStatus,
+    "temporarily_unavailable",
+  );
+  assert.equal(stats.body.sync.status, "temporarily_unavailable");
+  assert.equal(stats.body.sync.lastSuccessAt, collectedAt);
+  assert.equal(stats.body.latestSnapshot.cabinetCollectedAt, unavailableAt);
+});
+
+test("a delayed public sync cannot overwrite a concurrent private-ready state", async () => {
+  const imported = await json("/api/channels", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      url: "https://dzen.ru/race-public-channel",
+      name: "Public/private race fixture",
+    }),
+  });
+  assert.equal(imported.response.status, 201);
+  const channelId = imported.body.channel.id;
+  const dzenChannelId = imported.body.channel.dzenChannelId;
+  const headers = (key) => ({
+    "content-type": "application/json",
+    "x-kanal-stats-secret": "unit-test-private-stats-secret",
+    "idempotency-key": key,
+  });
+  const binding = {
+    profileId: "proteus-race-profile",
+    dzenChannelId,
+    kanalChannelId: channelId,
+  };
+  const bound = await json(`/api/channels/${channelId}/profile-binding`, {
+    method: "POST",
+    headers: headers("race-binding-1"),
+    body: JSON.stringify(binding),
+  });
+  assert.equal(bound.response.status, 200);
+
+  let releasePublicFetch;
+  racePublicFetchGate = new Promise((resolve) => {
+    releasePublicFetch = resolve;
+  });
+  const publicFetchEntered = new Promise((resolve) => {
+    racePublicFetchEntered = resolve;
+  });
+  const publicSyncPromise = json(`/api/channels/${channelId}/sync`, {
+    method: "POST",
+  });
+  await publicFetchEntered;
+
+  const collectedAt = new Date().toISOString();
+  const privateImport = await json(
+    `/api/channels/${channelId}/private-stats/import`,
+    {
+      method: "POST",
+      headers: headers("race-private-snapshot-1"),
+      body: JSON.stringify({
+        ...binding,
+        snapshot: {
+          collectedAt,
+          status: "ready",
+          period: {
+            kind: "realtime",
+            hours: 48,
+            from: new Date(
+              Date.parse(collectedAt) - 48 * 60 * 60 * 1_000,
+            ).toISOString(),
+            to: collectedAt,
+          },
+          subscribers: { state: "value", value: 12 },
+          publications: { state: "value", value: 4 },
+          realtime48h: { state: "value", total: 9, hours: 48 },
+          monetization: {
+            status: "connected",
+            income: { state: "value", valueMinor: 1234, currency: "RUB" },
+          },
+          audience: { status: "ready" },
+          provenance: {
+            source: "dzen_studio_visible_ui",
+            collectorVersion: "race-fixture",
+            page: "combined",
+          },
+        },
+      }),
+    },
+  );
+  assert.equal(privateImport.response.status, 200);
+  assert.equal(privateImport.body.sync.status, "ready");
+
+  releasePublicFetch();
+  const publicSync = await publicSyncPromise;
+  racePublicFetchGate = null;
+  racePublicFetchEntered = null;
+  assert.equal(publicSync.response.status, 200);
+  assert.equal(publicSync.body.sync.status, "ready");
+  assert.equal(publicSync.body.channel.status, "connected");
+  assert.equal(publicSync.body.latestSnapshot.publications, 4);
+  assert.equal(publicSync.body.latestSnapshot.realtime48hTotal, 9);
+  assert.equal(
+    publicSync.body.latestSnapshot.monetization.incomeMinorUnits,
+    1234,
+  );
+  assert.equal(publicSync.body.latestSnapshot.cabinetCollectedAt, collectedAt);
 });
 
 test("public Dzen synchronization rejects offsite redirects before fetching them", async () => {
@@ -898,6 +1255,7 @@ test("packages hosting metadata, migrations, and user-facing assets", async () =
   await Promise.all([
     access(new URL("../dist/.openai/drizzle/0000_redundant_star_brand.sql", import.meta.url)),
     access(new URL("../dist/.openai/drizzle/0002_lively_nebula.sql", import.meta.url)),
+    access(new URL("../dist/.openai/drizzle/0003_private_dzen_stats.sql", import.meta.url)),
     access(new URL("../public/kanal-ai.ico", import.meta.url)),
     access(new URL("../public/kanal-ai.png", import.meta.url)),
     access(new URL("../public/og.png", import.meta.url)),
